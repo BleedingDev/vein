@@ -272,13 +272,27 @@ priv struct Measure {
 }
 
 priv fn toolchain_candidates(c: Compiler) -> Candidates needs { std.sys.Fs, std.sys.Env } {
+    let candidates = compiler_inputs(c)
+    candidates.host = host_tools(live_tool_host(), parent_of(c.path))
+    candidates
+}
+
+priv fn action_toolchain(job: Job) -> ToolchainState needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, PathError } {
+    let cache = job.store.digest_cache()
+    if job.check_target.is_empty() { return measure_toolchain(cache, job.exec.compiler)? }
+    let candidates = compiler_inputs(job.exec.compiler)
+    let index = toolchain_index(cache, candidates)
+    measure_candidates(candidates, move index)?
+}
+
+priv fn compiler_inputs(c: Compiler) -> Candidates needs { std.sys.Fs, std.sys.Env } {
     let bin = parent_of(c.path)
     Candidates {
         compiler: c.path.clone(),
         dev_tool: std.path.join(bin, "blood-dev"),
         share: std.path.join(bin, "share"),
         std_inputs: std_inputs(c.path),
-        host: host_tools(live_tool_host(), bin),
+        host: [],
     }
 }
 

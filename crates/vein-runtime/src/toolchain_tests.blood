@@ -141,8 +141,7 @@ test "vein_runtime compiler discovery never looks in the working directory" {
 }
 
 priv fn check_stock_install(cache: DigestCache, compiler: Compiler) -> ToolchainState needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, PathError } {
-    let candidates = toolchain_candidates(compiler)
-    candidates.host = []
+    let candidates = compiler_inputs(compiler)
     let index = toolchain_index(cache, candidates)
     measure_candidates(candidates, move index)?
 }
@@ -206,5 +205,28 @@ test "vein_runtime stock toolchain hashes each std choice by content even when s
         check_write(std.path.join(plain, "sysroot.k2"), "std A")?
         check_write(std.path.join(shared, "sysroot.k2"), "std B")?
         assert check_stock_install(cache, compiler)?.digest != changed
+    }
+}
+
+
+test "vein_runtime check keys separate platforms and track compiler changes" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-check-key")?
+        defer std.test.TempDir.close_quiet(move t)
+        let on = check_bench(t.path(), true)?
+        let patch = check_stage_patch(on.compiler)?
+        provide { std.sys.Env.Overlay(patch) } {
+            let job = check_job(on.store, on.ws)?
+            job.args = ["check"]
+            job.check_target = "aarch64-apple-darwin"
+            let index = DigestIndex.load(job.store.digest_cache(), "index", job.checkout.root)
+            let first = check_prepare(job, mut index)?
+            job.check_target = "aarch64-unknown-linux-gnu"
+            let second = check_prepare(job, mut index)?
+            assert first.probe != second.probe
+            job.check_target = "aarch64-apple-darwin"
+            check_write(std.path.join(on.tools, "blood-dev"), "tool two")?
+            assert check_prepare(job, mut index)?.probe != first.probe
+        }
     }
 }

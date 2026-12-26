@@ -16,7 +16,7 @@ priv fn has_manifest(dir: str, name: str) -> bool needs { std.sys.Fs } {
     }
     if meta.kind is .Dir { return name == ".git" }
     if name != vein_core.WORKSPACE_MANIFEST_NAME || !(meta.kind is .File) || meta.len > MANIFEST_MAX_BYTES { return true }
-    let text = std.sys.Fs.read_text(path) catch { _ => return true }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return true }
     is_workspace_manifest(text)
 }
 

@@ -86,6 +86,7 @@ struct Job {
     checkout: Checkout
     os: LinkOs
     settings: RunSettings
+    check_target: str = ""
 }
 
 priv fn elapsed_ms(since: u64) -> u64 needs { std.sys.Clock } {
@@ -226,6 +227,7 @@ priv fn gather_facts(job: Job, invocation: Invocation, excluded_paths: Vec<str>,
     ancestor_inputs(mut index, checkout.root, mut env, mut ancestors)?
     let tokens = key_tokens(checkout, job.args.view_of())
     identity_tokens(job.exec, mut tokens)
+    if !job.check_target.is_empty() { tokens.push(.Literal("stock-check-v1=${job.check_target}")) }
     Gathered { snapshot, ancestors, env, tokens, family, lineage, excluded_paths: [p.clone() for p in excluded_paths] }
 }
 
@@ -281,7 +283,7 @@ priv fn prepare(job: Job, invocation: Invocation, mut index: DigestIndex, mut ti
     let excluded_paths = exclusion_paths(job.store, job.checkout, invocation)?
     try {
         let hashing = std.sys.Clock.now()
-        let toolchain = measure_toolchain(job.store.digest_cache(), job.exec.compiler)?
+        let toolchain = action_toolchain(job)?
         timings.toolchain_ms += elapsed_ms(hashing)
         let walking = std.sys.Clock.now()
         let gathered = gather_facts(job, invocation, excluded_paths, mut index)?
@@ -297,7 +299,7 @@ priv fn prepare(job: Job, invocation: Invocation, mut index: DigestIndex, mut ti
 
 priv fn evidence_changed(job: Job, prepared: Prepared, mut index: DigestIndex) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, PathError } {
     if take_snapshot(job, prepared, mut index)?.marks != prepared.evidence.snapshot.marks { return .Some("inputs changed while the compiler ran") }
-    let toolchain = measure_toolchain(job.store.digest_cache(), job.exec.compiler)?
+    let toolchain = action_toolchain(job)?
     if toolchain.digest != prepared.evidence.toolchain.digest || toolchain.marks != prepared.evidence.toolchain.marks {
         return .Some("the toolchain changed while the compiler ran")
     }
@@ -1239,7 +1241,7 @@ priv fn refuse_store_inside(store: CasStore, root: str) needs { std.sys.Fs } fai
 priv fn cached_run(job: Job, invocation: Invocation, mut timings: Timings) -> RunOutcome needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { DriverError, Declined } {
     let index = DigestIndex.load(job.store.digest_cache(), "index", job.checkout.root)
     let followed_first = false
-    if bootstrap_possible(job.store) {
+    if job.check_target.is_empty() && bootstrap_possible(job.store) {
         match bootstrap(job, invocation, mut index)? {
             .Ran(outcome) => {
                 index.save()
@@ -1273,6 +1275,11 @@ priv fn cached_dispatch(invocation: Invocation, args: [str], cwd: str, store: Ca
     let (targeted, os) = host_targeted(invocation)?
     refuse_store_inside(store, checkout.root)?
     let job = Job { store: store.duplicate(), exec: spec_copy(exec), args: [a.clone() for a in args], cwd: cwd.clone(), checkout, os, settings }
+    let selected = std.sys.Env.var("VEIN_BLOOD_BIN") ?? ""
+    if targeted.kind == .Check && (selected.is_empty() || selected == "blood") && !exec.vein_driver && exec.compiler.version(store.digest_cache()) == .Some("0.0.23") {
+        let host = vein_sys.host_profile()
+        if host.arch != .Unknown { job.check_target = vein_sys.target_triple_for(host.os, host.arch) }
+    }
     let timings = Timings {}
     cached_run(job, targeted, mut timings)?
 }
