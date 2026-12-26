@@ -1,0 +1,124 @@
+namespace vein_cli
+
+priv fn check_client_home(home: str) -> std.sys.EnvPatch fails { std.Malformed } {
+    check_clean_env().set("HOME", home)?.unset("VEIN_WORKERS").unset("VEIN_WORKERS_TOKEN")
+}
+
+priv fn check_client_file(home: str, text: str) -> str needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(home, ".config/vein")
+    vein_sys.ensure_private_dir(dir)?
+    let path = std.path.join(dir, "remote")
+    std.sys.write_text(path, text)?
+    check_set_mode(path, 0o600)?
+    path
+}
+
+test "vein_cli per-user cache selects only the allowed credential and keeps it out of compiler children" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("vein-client-access")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(t.path())?
+        let patch = check_client_home(home)?
+        provide { std.sys.Env.Overlay(patch) } {
+            let missing = client_config()?
+            provide { std.sys.Env.Overlay(missing) } {
+                assert vein_runtime.RemoteConfig.from_env()?.is_none()
+            }
+            let _ = check_client_file(home, "https://cache.example\r\nreader\r\nwriter\r\n")?
+            let builder = client_config()?
+            provide { std.sys.Env.Overlay(builder) } {
+                assert std.sys.Env.var("VEIN_REMOTE_TOKEN") == .Some("writer")
+                assert std.sys.Env.var("VEIN_WORKERS").is_none()
+                assert std.sys.Env.var("VEIN_WORKERS_TOKEN").is_none()
+                let .Some(config) = vein_runtime.RemoteConfig.from_env()? else { fail std.NotFound {} }
+                assert config.describe() == "https://cache.example (read-write, token set)"
+                let spec = vein_sys.CommandSpec.new("blood")
+                for entry in vein_sys.child_environment(spec)? {
+                    assert !entry.starts_with("VEIN_REMOTE_TOKEN=")
+                }
+                let raw = vein_sys.raw_child_environment(spec)?
+                provide { std.sys.Env.Fixed(move raw) } { assert std.sys.Env.var_bytes("VEIN_REMOTE_TOKEN").is_none() }
+            }
+            assert std.sys.Env.var("VEIN_REMOTE_TOKEN").is_none()
+            let off = std.sys.EnvPatch.new().set("VEIN_REMOTE_WRITE", "0")?
+            provide { std.sys.Env.Overlay(off) } {
+                let reader = client_config()?
+                provide { std.sys.Env.Overlay(reader) } {
+                    assert std.sys.Env.var("VEIN_REMOTE_TOKEN") == .Some("reader")
+                    assert std.sys.Env.var("VEIN_REMOTE_WRITE") == .Some("0")
+                }
+            }
+            let _ = check_client_file(home, "https://cache.example\nreader")?
+            let on = std.sys.EnvPatch.new().set("VEIN_REMOTE_WRITE", "1")?
+            provide { std.sys.Env.Overlay(on) } {
+                let restricted = client_config()?
+                provide { std.sys.Env.Overlay(restricted) } {
+                    assert std.sys.Env.var("VEIN_REMOTE_WRITE") == .Some("0")
+                    assert std.sys.Env.var("VEIN_REMOTE_TOKEN") == .Some("reader")
+                }
+            }
+        }
+    }
+}
+
+test "vein_cli an explicit endpoint or credential never borrows the other from the user file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("vein-client-env")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(t.path())?
+        let _ = check_client_file(home, "https://cache.example\nreader\nwriter")?
+        for url in ["", "https://other.example"] {
+            let patch = check_client_home(home)?.set("VEIN_REMOTE_URL", url)?
+            provide { std.sys.Env.Overlay(patch) } {
+                let settings = client_config()?
+                provide { std.sys.Env.Overlay(settings) } {
+                    assert std.sys.Env.var("VEIN_REMOTE_URL") == .Some(url.clone())
+                    assert std.sys.Env.var("VEIN_REMOTE_TOKEN").is_none()
+                    assert std.sys.Env.var("VEIN_REMOTE_WRITE").is_none()
+                }
+            }
+        }
+        let token = check_client_home(home)?.set("VEIN_REMOTE_TOKEN", "explicit")?
+        provide { std.sys.Env.Overlay(token) } {
+            let settings = client_config()?
+            provide { std.sys.Env.Overlay(settings) } {
+                assert std.sys.Env.var("VEIN_REMOTE_URL").is_none()
+                assert std.sys.Env.var("VEIN_REMOTE_TOKEN") == .Some("explicit")
+            }
+        }
+    }
+}
+
+test "vein_cli unsafe or malformed user files cannot enable a cache" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("vein-client-refuse")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(t.path())?
+        let patch = check_client_home(home)?
+        provide { std.sys.Env.Overlay(patch) } {
+            let dir = std.path.join(home, ".config/vein")
+            let path = check_client_file(home, "https://cache.example\nreader")?
+            check_set_mode(dir, 0o755)?
+            assert (try client_config()).is_err()
+            check_set_mode(dir, 0o700)?
+            check_set_mode(path, 0o644)?
+            assert (try client_config()).is_err()
+            check_set_mode(path, 0o600)?
+            for bad in ["", "https://cache.example", "https://cache.example\n\nwriter", "https://cache.example\nread er", "https://cache.example\nreader\nwriter\nextra", "https://cache.example/reader\nreader\nwriter"] {
+                let _ = check_client_file(home, bad)?
+                assert (try client_config()).is_err()
+            }
+            let _ = check_client_file(home, "https://cache.example\nreader")?
+            let target = std.path.join(dir, "target")
+            std.sys.Fs.rename(path, target)?
+            std.sys.Fs.symlink(target, path)?
+            assert (try client_config()).is_err()
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.rename(target, path)?
+            let moved = std.path.join(home, "moved")
+            std.sys.Fs.rename(dir, moved)?
+            std.sys.Fs.symlink(moved, dir)?
+            assert (try client_config()).is_err()
+        }
+    }
+}

@@ -17,6 +17,18 @@ priv fn objection_for(text: str, active: LinkOs) -> Option<str> {
     objection_with(text, .Some("0.0.19"), false, active)
 }
 
+test "vein_runtime workspace discovery and pin checks share Blood's manifest prefix" {
+    let header = "\u{feff}#!blood\r\n/// workspace\n\u{b}. // tag\nWorkspace\u{c}// body\r"
+    let pinned = "$header{ members: [\".\"], toolchain: \"0.0.23\" }"
+    assert is_workspace_manifest(pinned)
+    assert objection_with(pinned, .Some("0.0.23"), false, .Linux) is .None
+    assert objection_with(pinned, .Some("0.0.22"), false, .Linux) is .Some(_)
+    assert is_workspace_manifest("Workspace {")
+    for source in ["", "// Workspace {}", "Workspace", "WorkspaceName {}", "Workspace {}\u{0}", "namespace tiny\npub struct Workspace {}"] {
+        assert !is_workspace_manifest(source)
+    }
+}
+
 test "vein_runtime a Link block for another OS never forces a bypass" {
     assert objection_for(WINDOWS_ONLY, .Linux) is .None
     assert objection_for(WINDOWS_ONLY, .MacOs) is .None

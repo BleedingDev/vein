@@ -196,32 +196,20 @@ priv fn check_run_automatic(store: CasStore, ws: str, command: str, compiler: st
     provide { std.sys.Env.Overlay(patch) } { check_run_forking(store, ws, command)? }
 }
 
-priv fn check_run_with_policy(store: CasStore, ws: str, command: str, fork: str) -> RunOutcome needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { DriverError, std.Malformed, std.sys.IoError, vein_sys.ProcessError } {
-    let patch = check_toolchain(parent_of(ws))?.set("VEIN_FORK", fork)?
-    provide { std.sys.Env.Overlay(patch) } { check_run_forking(store, ws, command)? }
-}
-
-test "vein_runtime driver replays a pure suite from its second run and in a second worktree" {
+test "vein_runtime driver leaves pure test verdicts to Blood in each worktree" {
     provide { std.os.Libc, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("vein-driver-pure")?
         defer std.test.TempDir.close_quiet(move t)
-        let store = check_store(std.path.join(t.path(), "home"))?
+        let store = CasStore.open(std.path.join(t.path(), "home"))?
         let ws = std.path.join(t.path(), "a")
-        check_fixture(ws)?
-        let cold = check_run(store, ws, "test")?
-        check_that(cold.disposition == .Miss && cold.exit_code == 0, "cold.disposition == .Miss && cold.exit_code == 0")?
-        check_that(check_text(cold.stdout.clone()).contains("executed=1"), "check_text(cold.stdout.clone()).contains(executed=1)")?
-        check_that(cold.note.contains("not every test verdict was reused"), "cold.note.contains(not every test verdict was reused)")?
-        check_that(measured(store, .Generations)?.count == 0, "measured(store, .Generations)?.count == 0")?
-        let second = check_run(store, ws, "test")?
-        check_that(second.disposition == .Miss && second.note == "", "second.disposition == .Miss && second.note == ")?
-        check_that(check_text(second.stdout.clone()).contains("executed=0"), "check_text(second.stdout.clone()).contains(executed=0)")?
-        let third = check_run(store, ws, "test")?
-        check_that(third.disposition == .Hit && third.stdout == second.stdout && third.stderr == second.stderr, "third.disposition == .Hit && third.stdout == second.stdout && third.stderr == second.stderr")?
         let other = std.path.join(t.path(), "b")
+        check_fixture(ws)?
         check_fixture(other)?
-        let shared = check_run(store, other, "test")?
-        check_that(shared.disposition == .Hit && shared.stdout == second.stdout, "shared.disposition == .Hit && shared.stdout == second.stdout")?
+        for tree in [ws.clone(), ws.clone(), other.clone()] {
+            let run = check_run(store, tree, "test")?
+            check_that(run.disposition == .Bypass && run.exit_code == 0, log_line(run))?
+        }
+        check_that(check_generations(store)? == 0, "pure test results belong to Blood")?
     }
 }
 
@@ -229,46 +217,21 @@ test "vein_runtime driver never replays a suite whose test reads outside the wor
     provide { std.os.Libc, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("vein-driver-mixed")?
         defer std.test.TempDir.close_quiet(move t)
-        let store = check_store(std.path.join(t.path(), "home"))?
+        let store = CasStore.open(std.path.join(t.path(), "home"))?
         let ws = std.path.join(t.path(), "a")
         let outside = std.path.join(t.path(), "outside")
         check_write(outside, "good")?
         check_fixture(ws)?
         let reads = "namespace tiny\n\ntest \"reads outside\" {\n    provide { std.sys.Host } { assert std.sys.Fs.read_text(\"$outside\")? == \"good\" }\n}\n"
         check_write(std.path.join(ws, "src/outside.blood"), reads)?
-        let first = check_run(store, ws, "test")?
-        check_that(first.disposition == .Miss && first.exit_code == 0, "first.disposition == .Miss && first.exit_code == 0")?
-        let second = check_run(store, ws, "test")?
-        check_that(second.disposition == .Miss && second.exit_code == 0, "second.disposition == .Miss && second.exit_code == 0")?
-        check_that(check_text(second.stdout.clone()).contains("executed=1"), "check_text(second.stdout.clone()).contains(executed=1)")?
-        check_that(check_text(second.stdout.clone()).contains("cached=1"), "check_text(second.stdout.clone()).contains(cached=1)")?
-        check_that(measured(store, .Generations)?.count == 0, "measured(store, .Generations)?.count == 0")?
+        for _ in 0..2 {
+            let run = check_run(store, ws, "test")?
+            check_that(run.disposition == .Bypass && run.exit_code == 0, log_line(run))?
+        }
         check_write(outside, "bad")?
         let broken = check_run(store, ws, "test")?
-        check_that(broken.disposition == .Miss && broken.exit_code == 1, "broken.disposition == .Miss && broken.exit_code == 1")?
-    }
-}
-
-test "vein_runtime driver replays the first run of a worktree hydrated with verdicts" {
-    provide { std.os.Libc, std.sys.Host } {
-        let t = std.test.TempDir.with_prefix("vein-driver-reuse")?
-        defer std.test.TempDir.close_quiet(move t)
-        let store = check_store(std.path.join(t.path(), "home"))?
-        let ws = std.path.join(t.path(), "a")
-        check_fixture(ws)?
-        check_shared_sources(ws)?
-        check_that(check_run_with_policy(store, ws, "test", "1")?.disposition == .Miss, "check_run_snapshotting(store, ws, test)?.disposition == .Miss")?
-        let commented = std.path.join(t.path(), "c")
-        check_fixture(commented)?
-        check_shared_sources(commented)?
-        check_write(std.path.join(commented, "src/main.blood"), "${FIXTURE_MAIN}// note\n")?
-        check_that(!has_live_store(commented), "!has_live_store(commented)")?
-        let reused = check_run_with_policy(store, commented, "test", "auto")?
-        check_that(reused.forked && reused.disposition == .Miss && reused.note == "", "reused.forked && reused.disposition == .Miss && reused.note == ")?
-        check_that(has_live_store(commented), "has_live_store(commented)")?
-        check_that(reused.timings.snapshot_ms == 0 && measured(store, .Sessions)?.count == 1, "a cheap forked run does not snapshot again")?
-        check_that(check_text(reused.stdout.clone()).contains("cached=1"), "check_text(reused.stdout.clone()).contains(cached=1)")?
-        check_that(check_run(store, commented, "test")?.disposition == .Hit, "check_run(store, commented, test)?.disposition == .Hit")?
+        check_that(broken.disposition == .Bypass && broken.exit_code == 1, log_line(broken))?
+        check_that(check_generations(store)? == 0, "a mixed suite was stored")?
     }
 }
 

@@ -1,0 +1,53 @@
+namespace vein_runtime
+
+priv const VOLATILE_TEST_COMPILER: str = "#!/bin/sh\n[ -f ../offline ] && exit 7\ncase \"$$*\" in\n  *--json*) echo '{\"listing\":false,\"executed\":0,\"failed\":0,\"refused\":0}' ;;\n  *) echo 'ok listed=0 picked=1 executed=0 passed=1 failed=0 skipped=0 refused=0 cached=1' ;;\nesac\n"
+
+test "vein_runtime a fully cached Blood summary never hides a changed host fixture locally or remotely" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-test-policy")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = std.path.join(t.path(), "ws")
+        check_fixture(ws)?
+        let compiler = check_tool(std.path.join(t.path(), "tools"), "fake-blood", VOLATILE_TEST_COMPILER)?
+        let local = CasStore.open(std.path.join(t.path(), "local"))?
+        let peer = CasStore.open(std.path.join(t.path(), "peer"))?
+        let shared = std.path.join(t.path(), "shared")
+        let offline = std.path.join(t.path(), "offline")
+        let patch = check_clean_patch([("VEIN_REMOTE_URL", "file://$shared"), ("VEIN_REMOTE_WRITE", "1")])?
+        provide { std.sys.Env.Overlay(patch) } {
+            for command in ["test", "--json test -k adds"] {
+                let passed = check_outcome(local, ws, compiler, command)?
+                check_write(offline, "")?
+                let again = check_outcome(local, ws, compiler, command)?
+                let other = check_outcome(peer, ws, compiler, command)?
+                check_that(again.exit_code == 7 && again.disposition == .Bypass, log_line(again))?
+                check_that(other.exit_code == 7 && other.disposition == .Bypass, log_line(other))?
+                check_that(passed.exit_code == 0 && passed.disposition == .Bypass, log_line(passed))?
+                std.sys.Fs.remove(offline)?
+            }
+        }
+        check_that(check_generations(local)? == 0 && check_generations(peer)? == 0, "test results were stored")?
+        check_that(!path_exists(shared), "test results reached the file remote")?
+    }
+}
+
+test "vein_runtime prewarming cannot execute or cache tests" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-test-prewarm")?
+        defer std.test.TempDir.close_quiet(move t)
+        let on = check_sandbox(t.path())?
+        let store = CasStore.open(std.path.join(t.path(), "home"))?
+        let patch = check_patch(on.compiler)?.unset("VEIN_REMOTE_URL")
+        provide { std.sys.Env.Overlay(patch) } {
+            let args: Vec<str> = ["test"]
+            let refused = try {
+                let _ = prewarm_once(args.view_of(), on.ws, store)?
+                false
+            } catch {
+                WatchError.NotCacheable { .. } | WatchError.Refused { .. } => true,
+                WatchError.Failed { .. } => false,
+            }
+            check_that(refused && check_calls(on.tools) == 0, "prewarm must refuse before running Blood")?
+        }
+    }
+}

@@ -115,6 +115,8 @@ test "vein_runtime singleflight follower waits for a live leader process and tak
         {
             let stuck = check_holder(flight_path(store, probe), std.path.join(t.path(), "ready2"), "60", "")?
             defer check_reap(move stuck)
+            let unrelated = vein_core.ProbeId { digest: digest_of_text("other probe") }
+            assert check_join(store, unrelated, 0) == "leader"
             let refused = check_join(store, probe, 150)
             assert refused.starts_with("store lock: timed out")
         }

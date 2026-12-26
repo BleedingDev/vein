@@ -1,7 +1,6 @@
 namespace vein_runtime
 
-priv const ADMISSION_TIMEOUT_MS: u64 = 600_000
-priv const TEST_REPLAY_RULE: str = "replay=every-verdict-vouched"
+
 
 @derive(Copy, Eq, Show)
 pub enum Disposition { Hit, RemoteHit, Coalesced, Miss, Bypass }
@@ -23,7 +22,6 @@ pub struct Timings {
     pub snapshot_ms: u64 = 0
     pub toolchain_ms: u64 = 0
     pub inputs_ms: u64 = 0
-    pub admit_ms: u64 = 0
     pub publish_ms: u64 = 0
     pub overlap_ms: u64 = 0
 }
@@ -227,7 +225,6 @@ priv fn gather_facts(job: Job, invocation: Invocation, excluded_paths: Vec<str>,
     let ancestors: Vec<str> = []
     ancestor_inputs(mut index, checkout.root, mut env, mut ancestors)?
     let tokens = key_tokens(checkout, job.args.view_of())
-    if invocation.kind == .Test { tokens.push(.Literal(TEST_REPLAY_RULE)) }
     identity_tokens(job.exec, mut tokens)
     Gathered { snapshot, ancestors, env, tokens, family, lineage, excluded_paths: [p.clone() for p in excluded_paths] }
 }
@@ -587,12 +584,6 @@ priv fn capture_outputs(store: CasStore, prepared: Prepared, staging: Staging, n
     tainted
 }
 
-priv fn record_peak(job: Job, prepared: Prepared, measured: Option<u64>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if measured is .Some(peak) && !daemon_may_compile(job.exec, prepared.invocation.kind, job.args.view_of()) {
-        let _: Result<(), StoreError> = try RssStore.open(job.store).record(prepared.unit, peak)
-    }
-}
-
 struct Baseline {
     stamps: DirStamps
     fault: str
@@ -689,9 +680,7 @@ priv fn settle_compile(job: Job, prepared: Prepared, mut staging: Staging, mut o
     if staging.root.is_empty() { return }
     if out.exit_code == 0 && staging.defaulted && reported_entry(out.stdout.view_of()) is .Some(entry) && default_name_for(job, prepared, entry) != file_name_of(staging.outputs[0].at) {
         staging = unstaged(job.args.view_of(), "not stored: the output name cannot be determined")
-        let admitted = admit(job.store, prepared, job.settings.mem_limit_bytes)?
-        let Admitted { guard, waited: _, blood_jobs } = move admitted
-        let running = start_compile(compiler_command(job.exec, job.args.view_of(), job.cwd, blood_jobs, resolve_obj_cache(job.store)), .Some(move guard))?
+        let running = start_compile(compiler_command(job.exec, job.args.view_of(), job.cwd, .None, resolve_obj_cache(job.store)))?
         out = finish_compile(move running, mut timings)?
         return
     }
@@ -761,9 +750,6 @@ priv fn unrecorded(note: str) -> Recorded { Recorded { digest: .None, note: note
 
 priv fn record_miss(job: Job, prepared: Prepared, staging: Staging, out: vein_sys.ProcessOutput, locks: OutputLocks, locked: bool, disturbed: Option<str>) -> Recorded needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if out.exit_code != 0 { return unrecorded("failure is not cached") }
-    if prepared.invocation.kind == .Test && !vouches_every_verdict(job.args.view_of(), out.stdout.view_of()) {
-        return unrecorded("not every test verdict was reused, so the run is not replayable")
-    }
     if !locked { return unrecorded("not stored: the output could not be locked before the compile") }
     try {
         Recorded { digest: .Some(publish(job, prepared, staging, out, locks, disturbed)?), note: "" }
@@ -846,64 +832,15 @@ priv fn snapshot_quietly(store: CasStore, prepared: Prepared, sources: Vec<vein_
     let _: Result<SnapshotOutcome, StoreError> = try store.snapshot_session(prepared.checkout.root, prepared.session_unit, sources.view_of())
 }
 
-priv fn release_admission(move admitted: Option<LeaseGuard>) needs { std.sys.Fs } {
-    match move admitted {
-        .Some(guard) => LeaseGuard.release(move guard),
-        .None => {}
-    }
-}
-
-linear struct Admitted {
-    guard: LeaseGuard
-    waited: bool
-    blood_jobs: Option<u64>
-}
-
-priv fn admission_request(store: CasStore, prepared: Prepared) -> vein_core.AdmissionRequest needs { std.sys.Fs } {
-    vein_core.AdmissionRequest {
-        unit: prepared.unit,
-        family: prepared.checkout.cwd_rel.clone(),
-        predicted_bytes: RssStore.open(store).predict(prepared.unit),
-        cpu_slots: 1,
-    }
-}
-
-priv fn admission_failed(reason: str) -> DriverError {
-    DriverError.Execution { detail: "memory admission failed, so the compiler was not started: $reason" }
-}
-
-priv fn admit(store: CasStore, prepared: Prepared, mem_limit_bytes: Option<u64>) -> Admitted needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { DriverError } {
-    let request = admission_request(store, prepared)
+priv fn start_compile(spec: vein_sys.CommandSpec) -> vein_sys.RunningCommand needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { DriverError } {
     try {
-        let (guard, admission) = LeaseTable.open(store).admit(request, ADMISSION_TIMEOUT_MS) { live_host_budget(host_cpu_slots(), mem_limit_bytes) }?
-        let slots: u64 = if admission.cpu_slots == 0 { host_cpu_slots() } else { admission.cpu_slots }
-        Admitted { guard, waited: admission.oversized.is_some(), blood_jobs: resolve_auto_jobs(slots, admission.active_leases) }
+        vein_sys.start_command(spec)?
     } catch {
-        StoreError.Io { detail } => fail admission_failed(detail),
-        StoreError.Lock { detail } => fail admission_failed(detail),
-        StoreError.Corrupt { .. } | StoreError.Missing { .. } | StoreError.BadRecord { .. } => fail admission_failed("unusable lease record"),
+        e => fail DriverError.Execution { detail: process_detail(e) },
     }
 }
 
-linear struct Compiling {
-    command: vein_sys.RunningCommand
-    lease: Option<LeaseGuard>
-}
-
-priv fn start_compile(spec: vein_sys.CommandSpec, move lease: Option<LeaseGuard>) -> Compiling needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { DriverError } {
-    let started = try vein_sys.start_command(spec)
-    match move started {
-        .Ok(command) => Compiling { command, lease },
-        .Err(e) => {
-            release_admission(move lease)
-            fail DriverError.Execution { detail: process_detail(e) }
-        }
-    }
-}
-
-priv fn finish_compile(move running: Compiling, mut timings: Timings) -> vein_sys.ProcessOutput needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DriverError } {
-    let Compiling { command, lease } = move running
-    defer release_admission(move lease)
+priv fn finish_compile(move command: vein_sys.RunningCommand, mut timings: Timings) -> vein_sys.ProcessOutput needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DriverError } {
     let started = command.started_ns()
     let out = try {
         vein_sys.RunningCommand.finish(move command)?
@@ -949,34 +886,19 @@ priv fn execute_miss(job: Job, mut prepared: Prepared, locks: OutputLocks, locke
     let policy = fork_policy()
     let forked = policy != .Never && hydrate_quietly(store, prepared, prepared.evidence.snapshot.sources)
     timings.hydrate_ms = elapsed_ms(hydrating)
-    let admitting = std.sys.Clock.now()
-    let admitted = admit(store, prepared, job.settings.mem_limit_bytes)?
-    let Admitted { guard, waited, blood_jobs } = move admitted
-    timings.admit_ms = elapsed_ms(admitting)
-    if waited {
-        let refreshed = try prepare(job, prepared.invocation, mut index, mut timings)
-        match move refreshed {
-            .Ok(fresh) => prepared = fresh,
-            .Err(declined) => {
-                LeaseGuard.release(move guard)
-                fail declined
-            }
-        }
-    }
     let staging = plan_staging(job, prepared, locks)
     let staging_root: str = staging.root.clone()
     defer discard_staging(staging_root)
     let baseline = compile_baseline(job, prepared)
-    let cmd = compiler_command(job.exec, staging.args.view_of(), job.cwd, blood_jobs, resolve_obj_cache(store))
-    apply_shard_workers(mut cmd, store, blood_jobs)
-    let running = start_compile(cmd, .Some(move guard))?
+    let cmd = compiler_command(job.exec, staging.args.view_of(), job.cwd, .None, resolve_obj_cache(store))
+    apply_shard_workers(mut cmd, store, .None)
+    let running = start_compile(cmd)?
     let out = finish_compile(move running, mut timings)?
     settle_compile(job, prepared, mut staging, mut out, mut timings)?
     let publishing = std.sys.Clock.now()
     let disturbed: Option<str> = if out.exit_code == 0 { compile_disturbance(job, prepared, staging, baseline, mut index) } else { .None }
     let undisturbed = disturbed is .None
     let recorded = record_miss(job, prepared, staging, out, locks, locked, disturbed)
-    record_peak(job, prepared, out.max_rss_bytes)
     index.save()
     install_staged(staging, out.exit_code)?
     if recorded.digest is .Some(digest) { push_remote(store, prepared, mut remote, digest) }
@@ -990,7 +912,6 @@ priv fn execute_miss(job: Job, mut prepared: Prepared, locks: OutputLocks, locke
         compile_ms: timings.compile_ms,
         hydrate_ms: timings.hydrate_ms,
         snapshot_ms: timings.snapshot_ms,
-        admit_ms: timings.admit_ms,
         publish_ms: timings.publish_ms,
     }
     RunOutcome {
@@ -1160,18 +1081,6 @@ priv fn try_flight(store: CasStore, probe: vein_core.ProbeId) -> Option<Flight> 
     }
 }
 
-priv fn solo_lease(store: CasStore, prepared: Prepared) -> Option<LeaseGuard> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let request = admission_request(store, prepared)
-    try {
-        match LeaseTable.open(store).try_admit_solo(request)? {
-            .Acquired(guard, _) => Option<LeaseGuard>.Some(guard),
-            .Contended => Option<LeaseGuard>.None,
-        }
-    } catch {
-        StoreError.Io { .. } | StoreError.Missing { .. } | StoreError.Corrupt { .. } | StoreError.BadRecord { .. } | StoreError.Lock { .. } => Option<LeaseGuard>.None,
-    }
-}
-
 priv fn bootstrap(job: Job, invocation: Invocation, mut index: DigestIndex) -> Bootstrapped needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { DriverError, Declined } {
     let stamping = std.sys.Clock.now()
     let .Some(stamps) = cold_stamps(job) else { return .Ordinary(false) }
@@ -1205,19 +1114,12 @@ priv fn bootstrap(job: Job, invocation: Invocation, mut index: DigestIndex) -> B
             .TimedOut => fail output_held(planned),
         },
     }
-    let admitting = std.sys.Clock.now()
-    let lease = solo_lease(job.store, prepared)
-    if lease.is_none() {
-        release_admission(move lease)
-        return .Ordinary(false)
-    }
-    let timings = Timings { admit_ms: elapsed_ms(admitting), inputs_ms }
+    let timings = Timings { inputs_ms }
     let staging = plan_staging(job, prepared, locks)
     let staging_root: str = staging.root.clone()
     defer discard_staging(staging_root)
     let baseline = compile_baseline(job, prepared)
-    let blood_jobs = resolve_auto_jobs(host_cpu_slots(), 1)
-    let running = start_compile(compiler_command(job.exec, staging.args.view_of(), job.cwd, blood_jobs, resolve_obj_cache(job.store)), move lease)?
+    let running = start_compile(compiler_command(job.exec, staging.args.view_of(), job.cwd, .None, resolve_obj_cache(job.store)))?
     .Ran(overlap_miss(job, mut prepared, move cold, move running, mut staging, baseline, locks, locked, mut index, mut timings)?)
 }
 
@@ -1235,9 +1137,9 @@ priv fn hash_beside(job: Job, mut watch: ChildWatch) -> Hashed needs { std.os.Li
     }
 }
 
-priv fn overlap_miss(job: Job, mut prepared: Prepared, move cold: Cold, move running: Compiling, mut staging: Staging, baseline: Baseline, locks: OutputLocks, locked: bool, mut index: DigestIndex, mut timings: Timings) -> RunOutcome needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { DriverError } {
-    let started_ns = running.command.started_ns()
-    let watch = ChildWatch { pid: running.command.pid() }
+priv fn overlap_miss(job: Job, mut prepared: Prepared, move cold: Cold, move running: vein_sys.RunningCommand, mut staging: Staging, baseline: Baseline, locks: OutputLocks, locked: bool, mut index: DigestIndex, mut timings: Timings) -> RunOutcome needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { DriverError } {
+    let started_ns = running.started_ns()
+    let watch = ChildWatch { pid: running.pid() }
     let hashing_ns = std.sys.Clock.now()
     let hashed = hash_beside(job, mut watch)
     let hashed_ns = std.sys.Clock.now()
@@ -1267,7 +1169,6 @@ priv fn overlap_miss(job: Job, mut prepared: Prepared, move cold: Cold, move run
     }
     let undisturbed = disturbed is .None
     let recorded = if !identified { unrecorded(fault) } else { record_miss(job, prepared, staging, out, locks, locked, disturbed) }
-    if identified { record_peak(job, prepared, out.max_rss_bytes) }
     install_staged(staging, out.exit_code)?
     timings.publish_ms = elapsed_ms(publishing)
     let snapshotting = std.sys.Clock.now()
@@ -1278,7 +1179,6 @@ priv fn overlap_miss(job: Job, mut prepared: Prepared, move cold: Cold, move run
         snapshot_ms: timings.snapshot_ms,
         toolchain_ms: timings.toolchain_ms,
         inputs_ms: timings.inputs_ms,
-        admit_ms: timings.admit_ms,
         publish_ms: timings.publish_ms,
         overlap_ms: timings.overlap_ms,
     }
@@ -1319,11 +1219,12 @@ priv fn release_lease(move lease: Option<StoreLease>) needs { std.sys.Fs } {
     }
 }
 
-priv fn open_checkout(cwd: str) -> Checkout needs { std.sys.Fs, std.sys.Env } fails { Declined } {
+priv fn open_checkout(cwd: str) -> Checkout needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { Declined } {
+    let checkout = Checkout.discover(cwd)?
     if vein_sys.non_utf8_env_name() is .Some(name) { fail Declined { why: "environment entry $name is not valid UTF-8" } }
-    if untrackable_env() is .Some(name) { fail Declined { why: "$name points at inputs VEIN cannot trace" } }
+    if untrackable_env(checkout.root) is .Some(name) { fail Declined { why: "$name points at inputs VEIN cannot trace" } }
     if unrunnable_cc() { fail Declined { why: "BLOOD_CC does not name an executable file" } }
-    Checkout.discover(cwd)?
+    checkout
 }
 
 priv fn refuse_store_inside(store: CasStore, root: str) needs { std.sys.Fs } fails { Declined } {
@@ -1360,6 +1261,8 @@ priv fn cached_run(job: Job, invocation: Invocation, mut timings: Timings) -> Ru
 }
 
 priv fn cached_dispatch(invocation: Invocation, args: [str], cwd: str, store: CasStore, exec: ExecutionSpec, settings: RunSettings) -> RunOutcome needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { DriverError, Declined } {
+    if invocation.kind == .Test { fail Declined { why: "tests may depend on host state; Blood decides which verdicts to reuse" } }
+    if invocation.kind == .Lint && std.sys.Env.var("BLOOD_NO_VERDICT_CACHE") == .Some("1") { fail Declined { why: "BLOOD_NO_VERDICT_CACHE disables lint replay" } }
     let lease = try {
         Option.Some(store.lease_build()?)
     } catch {
@@ -1394,7 +1297,7 @@ priv fn dispatch(args: [str], cwd: str, store: CasStore, exec: ExecutionSpec, se
 priv fn log_line(outcome: RunOutcome) -> str {
     let fork: str = if outcome.forked { " forked" } else { "" }
     let t = outcome.timings
-    let line = "vein: ${outcome.disposition.name()}$fork total=${t.total_ms}ms toolchain=${t.toolchain_ms}ms inputs=${t.inputs_ms}ms admit=${t.admit_ms}ms compile=${t.compile_ms}ms publish=${t.publish_ms}ms hydrate=${t.hydrate_ms}ms snapshot=${t.snapshot_ms}ms overlap=${t.overlap_ms}ms exit=${outcome.exit_code}"
+    let line = "vein: ${outcome.disposition.name()}$fork total=${t.total_ms}ms toolchain=${t.toolchain_ms}ms inputs=${t.inputs_ms}ms compile=${t.compile_ms}ms publish=${t.publish_ms}ms hydrate=${t.hydrate_ms}ms snapshot=${t.snapshot_ms}ms overlap=${t.overlap_ms}ms exit=${outcome.exit_code}"
     if outcome.note.is_empty() { line } else { "$line (${outcome.note})" }
 }
 

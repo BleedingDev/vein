@@ -238,18 +238,22 @@ priv fn directory_store(path: str) -> CasStore needs { std.sys.Fs } fails { Remo
 }
 
 priv fn directory_fetch(path: str, kind: RemoteKind, digest: vein_core.Digest) -> Option<Vec<u8>> needs { std.sys.Fs } fails { RemoteError } {
-    let store = directory_store(path)?
+    let store = CasStore { root: path.clone() }
     let at: str = match kind {
         .Blob => store.blob_path(digest),
-        .Generation => store.path("generations/${digest.to_hex()}"),
+        .Generation => generation_path(store, digest),
         .Probe => store.path("probes/${digest.to_hex()}"),
     }
-    if !path_exists(at) { return .None }
     try {
-        if std.sys.Fs.lstat(at)?.len > kind_cap(kind) { fail RemoteError.Rejected { detail: "oversized object" } }
+        let meta = std.sys.Fs.lstat(at)?
+        if !(meta.kind is .File) { fail RemoteError.Rejected { detail: "expected a regular file" } }
+        if meta.len > kind_cap(kind) { fail RemoteError.Rejected { detail: "oversized object" } }
         .Some(std.sys.Fs.read(at)?)
     } catch {
-        std.sys.IoError { kind: why, .. } => fail RemoteError.Unavailable { detail: std.sys.IoKind.message(why) },
+        std.sys.IoError { kind: why, .. } => {
+            if why is .NotFound { return .None }
+            fail RemoteError.Unavailable { detail: std.sys.IoKind.message(why) }
+        }
         _ => ?,
     }
 }
@@ -436,6 +440,7 @@ priv fn push_generation(store: CasStore, config: RemoteConfig, probe: vein_core.
 }
 
 pub fn CasStore.push(store: CasStore, config: RemoteConfig, probe: vein_core.ProbeId, digest: vein_core.Digest) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { RemoteError } {
+    if !config.write { fail RemoteError.Rejected { detail: "remote is read-only" } }
     if remote_cooling_down(store) { fail RemoteError.Unavailable { detail: "cooling down after a recent failure" } }
     try {
         push_generation(store, config, probe, digest)?

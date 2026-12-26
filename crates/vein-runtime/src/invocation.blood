@@ -70,9 +70,20 @@ priv fn emit_kind(value: str) -> Option<vein_core.EmitKind> {
 }
 
 priv fn apply_value(mut found: Invocation, flag: str, value: str) -> bool {
+    if flag != "-o" && flag != "--emit-header" && vein_sys.is_abs_path(value) { return false }
     match flag {
-        "-o" => found.output = .Some(value.clone()),
-        "--emit-header" => found.header = .Some(value.clone()),
+        "-o" => {
+            if value.trim().is_empty() || found.output.is_some() { return false }
+            found.output = .Some(value.clone())
+        }
+        "--emit-header" => {
+            if value.trim().is_empty() || found.header.is_some() { return false }
+            found.header = .Some(value.clone())
+        }
+        "--format" => {
+            if value != "tty" && value != "compact" && value != "json" { return false }
+            found.json = value == "json"
+        }
         "--emit" => {
             let .Some(kind) = emit_kind(value) else { return false }
             found.emit = kind
@@ -122,7 +133,10 @@ pub fn classify(args: [str]) -> Classification {
         let (flag, inline) = split_flag(args[at])
         if !flag.starts_with("-") {
             positionals += 1
-            found.entry = if found.entry.is_empty() { args[at].clone() } else { "${found.entry} ${args[at]}" }
+            if verb == .Build {
+                if vein_sys.is_abs_path(args[at]) { return .Bypass("build requires an entry name") }
+                found.entry = args[at].clone()
+            }
             continue(at + 1)
         }
         if takes_value(verb, flag) {
@@ -132,10 +146,11 @@ pub fn classify(args: [str]) -> Classification {
                 .Some(v) => v.clone(),
                 .None => args[at + 1].clone(),
             }
+            if inline.is_none() && value.starts_with("-") { return .Bypass("flag is missing its value: $flag") }
             if !apply_value(mut found, flag, value) { return .Bypass("unsupported value for $flag") }
             continue(next)
         }
-        let known = if inline.is_some() { flag == "--guard" } else { is_switch(verb, flag) }
+        let known = if inline.is_some() { verb == .Test && flag == "--guard" && inline == .Some("underflow") } else { is_switch(verb, flag) }
         if !known { return .Bypass("unsupported flag: ${args[at]}") }
         if flag == "--json" { found.json = true }
         continue(at + 1)
@@ -147,17 +162,81 @@ pub fn classify(args: [str]) -> Classification {
 
 priv const FIXED_ENV: str = "SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET DEVELOPER_DIR TOOLCHAINS CC CFLAGS LDFLAGS CPATH C_INCLUDE_PATH LIBRARY_PATH COMPILER_PATH GCC_EXEC_PREFIX CCC_OVERRIDE_OPTIONS SOURCE_DATE_EPOCH NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR TERM COLORTERM COLUMNS CI AGENT TZ VEIN_EPHEMERAL LD_RUN_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH OBJCPLUS_INCLUDE_PATH INCLUDE LIB VCToolsInstallDir WindowsSdkDir WindowsSDKVersion WASI_SYSROOT ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME ANDROID_NDK_ROOT NDK_HOME TVOS_DEPLOYMENT_TARGET WATCHOS_DEPLOYMENT_TARGET XROS_DEPLOYMENT_TARGET VEIN_DAEMON_PROFILE"
 
-priv const UNTRACKABLE_ENV: str = "BLOOD_DB BLOOD_STD_STORE BLOOD_SYSROOT BLOOD_STD_SNAPSHOT BLOOD_REPO_ROOT BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_MUSL_SYSROOT BLOOD_UPDATE_TEST_CTRL BLOOD_LIBLLVM BLOOD_LLVM_BIN BLOOD_LLVM_DLL"
+priv const UNTRACKABLE_ENV: str = "BLOOD_DB BLOOD_STD_STORE BLOOD_SYSROOT BLOOD_STD_SNAPSHOT BLOOD_REPO_ROOT BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_MUSL_SYSROOT BLOOD_UPDATE_TEST_CTRL BLOOD_LIBLLVM BLOOD_LLVM_BIN BLOOD_LLVM_DLL BLOOD_DEV_PROVISION BLOOD_DEV_CAPTURE BLOOD_DEV_STATS BLOOD_BUDGET_AUDIT BLOOD_PKG_CACHE BLOOD_WASM_LD BLOOD_MACOSX_SDK BLOOD_IOS_SDK BLOOD_IOS_SIMULATOR_SDK BLOOD_TVOS_SDK BLOOD_TVOS_SIMULATOR_SDK BLOOD_WATCHOS_SDK BLOOD_WATCHOS_SIMULATOR_SDK BLOOD_XROS_SDK BLOOD_XROS_SIMULATOR_SDK BLOOD_MACCATALYST_SDK"
 
-priv fn untrackable_env() -> Option<str> needs { std.sys.Env } {
+priv const FORCE_EXECUTION_ENV: str = "BLOOD_QUERY_V2_COLD BLOOD_RT_NOCACHE BLOOD_KEEP_STAGE BLOOD_DEV_FRESH BLOOD_QUERY_PROFILE BLOOD_TEST_PROFILE"
+
+priv const OPERATIONAL_ENV: str = "BLOOD_DAEMON BLOOD_JOBS BLOOD_JOBSERVER BLOOD_JOBSERVER_SLOTS BLOOD_CACHE_DIR BLOOD_OBJ_CACHE BLOOD_WS_TEST_DB BLOOD_WS_TEST_BRANCH BLOOD_WS_TEST_COMPILER BLOOD_TEST_LOCKED_STORES BLOOD_TEST_LOCKED_IDS BLOOD_TEST_DONE"
+
+priv fn cache_path(raw: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    let path = std.path.trim_dir_in(flavor, raw)
+    if raw.trim() != raw || path.trim() != path { return .None }
+    if flavor is .Windows {
+        if !std.path.is_fully_qualified_win(path) { return .None }
+        if !(std.path.parse_win_prefix(path).kind is .DriveAbs | .Unc) { return .None }
+    } else if !path.starts_with("/") || raw.starts_with("//") { return .None }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { return .None }
+    }
+    let clean = if vein_sys.is_windows() { vein_sys.slash_path(path) } else { path.clone() }
+    for part in clean.split("/") {
+        if part == "." || part == ".." { return .None }
+    }
+    .Some(path)
+}
+
+priv fn usable_cache_ancestor(path: str, existing: bool) -> bool needs { std.os.Libc } {
+    if vein_sys.is_windows() { return true }
+    let dir = std.os.DirFd.open_dir_nofollow(path) ?? return false
+    defer std.os.DirFd.close_quiet(move dir)
+    if !dir.access_bytes(b".", 0o3) { return false }
+    if !existing { return true }
+    let stat = dir.fstatat_bytes(b".", 0) ?? return false
+    std.os.current_euid() == .Some(std.sys.stat_uid(stat)) && std.sys.stat_mode(stat) & 0o022 == 0
+}
+
+priv fn external_cache(root: str, raw: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let .Some(path) = cache_path(raw) else { return false }
+    let boundary = nearest_with(root, ".git") ?? root.clone()
+    if below(boundary, path).is_some() { return false }
+    loop (dir: str = path.clone()) {
+        let entry = try {
+            std.sys.Fs.lstat(dir)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound) { return false }
+                let .Some(parent) = vein_sys.parent_dir(dir) else { return false }
+                continue(parent)
+            }
+        }
+        if dir == path && !(entry.kind is .Dir) { return false }
+        let physical = std.sys.Fs.resolve(dir) ?? return false
+        if !is_directory(physical) || below(boundary, physical).is_some() { return false }
+        return usable_cache_ancestor(physical, dir == path)
+    }
+}
+
+priv fn untrackable_env(root: str) -> Option<str> needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
     for name in UNTRACKABLE_ENV.split(" ") {
         if std.sys.Env.var_bytes(name) is .Some(value) && !value.is_empty() { return .Some(name.clone()) }
+    }
+    for name in FORCE_EXECUTION_ENV.split(" ") {
+        if std.sys.Env.var(name) == .Some("1") { return .Some(name.clone()) }
+    }
+    let verify = std.sys.Env.var("BLOOD_VERIFY") ?? ""
+    if verify == "1" || verify == "full" || verify == "dirty" { return .Some("BLOOD_VERIFY") }
+    if std.sys.env_knob("CACHE_DIR") is .Some(path) && !external_cache(root, path) { return .Some("BLOOD_CACHE_DIR") }
+    if std.sys.env_knob("OBJ_CACHE") is .Some(path) {
+        let setting = path.trim()
+        if setting != "" && setting != "0" && setting != "off" && setting != "none" && !external_cache(root, path) { return .Some("BLOOD_OBJ_CACHE") }
     }
     .None
 }
 
 priv fn compile_env() -> Vec<vein_core.EnvInput> needs { std.sys.Env } {
     let fixed = FIXED_ENV.split(" ")
+    let operational = OPERATIONAL_ENV.split(" ")
     let found: Vec<vein_core.EnvInput> = []
     for entry in std.sys.Env.vars_bytes() {
         let name = try {
@@ -165,7 +244,7 @@ priv fn compile_env() -> Vec<vein_core.EnvInput> needs { std.sys.Env } {
         } catch {
             std.Malformed { .. } => continue,
         }
-        if name != "BLOOD_DAEMON" && name != "BLOOD_JOBS" && name != "BLOOD_OBJ_CACHE" && (name.starts_with("BLOOD_") || fixed.contains(name)) {
+        if (name.starts_with("BLOOD_") && !operational.contains(name)) || fixed.contains(name) {
             found.push(vein_core.EnvInput { name, value: .Some(env_value_digest(entry.value.view_of())) })
         }
     }

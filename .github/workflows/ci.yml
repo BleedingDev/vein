@@ -14,7 +14,9 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  BLOOD_VERSION: "0.0.22"
+  BLOOD_VERSION: "0.0.23"
+  VEIN_REMOTE_URL: ""
+  VEIN_REMOTE_WRITE: "0"
   GITLEAKS_VERSION: "8.30.1"
 
 jobs:
@@ -26,6 +28,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Project files are present
         shell: bash
@@ -120,10 +123,11 @@ jobs:
           python3 docs/media/render.py --check
 
       - name: Shell scripts
-        run: shellcheck scripts/*.sh
+        shell: bash
+        run: git ls-files -z -- '*.sh' | xargs -0 -r shellcheck --
 
   blood:
-    name: Blood 0.0.22 (${{ matrix.os }})
+    name: Blood 0.0.23 (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -132,6 +136,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Clang and LLD 19
         if: runner.os == 'Linux'
@@ -139,34 +145,49 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang-19 lld-19
 
-      - name: Install Blood
+      - name: Verify installer and install stock Blood
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          curl -fsSLO "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh"
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          echo "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  install.sh" | shasum -a 256 -c -
           sh install.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          {
+            echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache"
+            echo "VEIN_HOME=$RUNNER_TEMP/vein-cache"
+          } >> "$GITHUB_ENV"
 
       - name: Fetch locked packages
+        shell: bash
         run: |
-          blood --version
+          banner="$(blood --version)"
+          echo "$banner"
+          [[ "$banner " == "blood $BLOOD_VERSION "* ]]
           blood pkg fetch
+          git diff --exit-code HEAD -- package.lock
 
       - name: Type and ownership check
         run: blood check
+
+      - name: Lint
+        run: blood lint
 
       - name: Tests
         run: python3 .github/scripts/blood_test.py
 
       - name: Release build & byte-identicality gate
         shell: bash
+        env:
+          VEIN_BLOOD_BIN: blood
         run: |
           set -euo pipefail
           blood build --release vein_cli.main -o vein
           ./vein --version
           ./vein --help > /dev/null
-          mkdir -p "$RUNNER_TEMP/id-ws/src" "$RUNNER_TEMP/id-home" "$RUNNER_TEMP/id-out"
+          mkdir -p "$RUNNER_TEMP/id-ws/src" "$RUNNER_TEMP/id-out"
+          mkdir -m 700 "$RUNNER_TEMP/id-home"
           printf 'Workspace {\n    members: ["."]\n}\n' > "$RUNNER_TEMP/id-ws/workspace.blood"
           printf 'Package {\n    name: "parity"\n}\n' > "$RUNNER_TEMP/id-ws/package.blood"
           printf 'namespace parity\n\npub fn main() needs { std.sys.Stdio } {\n    let _: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out("vein-parity-ok\\n")\n}\n' > "$RUNNER_TEMP/id-ws/src/main.blood"
@@ -180,7 +201,8 @@ jobs:
           rm -f parity-bin
           VEIN_LOG=1 VEIN_HOME="$RUNNER_TEMP/id-home" "$VEIN_BIN" blood build --release parity.main -o parity-bin 2>&1 | tee "$RUNNER_TEMP/hit.log"
           grep -q "vein: hit" "$RUNNER_TEMP/hit.log"
-          ./parity-bin | grep -qx "vein-parity-ok"
+          ./parity-bin > "$RUNNER_TEMP/parity.out"
+          grep -qx "vein-parity-ok" "$RUNNER_TEMP/parity.out"
           h_stock="$(shasum -a 256 "$RUNNER_TEMP/id-out/stock-bin" | awk '{print $1}')"
           h_miss="$(shasum -a 256 "$RUNNER_TEMP/id-out/miss-bin" | awk '{print $1}')"
           h_hit="$(shasum -a 256 parity-bin | awk '{print $1}')"
@@ -193,37 +215,48 @@ jobs:
         run: blood build vein_cli.main --emit=ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/ir-win"
 
   windows:
-    name: Blood 0.0.22 (windows-latest)
+    name: Blood 0.0.23 (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Install Blood 0.0.22 (Windows x86_64)
+      - name: Verify installer and install stock Blood (Windows x86_64)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $ver = $env:BLOOD_VERSION
-          $zip = "$env:RUNNER_TEMP\blood-$ver-windows-x86_64.zip"
-          $dest = "$env:RUNNER_TEMP\blood-bin"
-          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-windows-x86_64.zip" -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath $dest -Force
-          $bloodExe = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
-          if (-not $bloodExe) { throw "blood.exe not found in archive" }
-          $bloodExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $installer = Join-Path $env:RUNNER_TEMP "install.ps1"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $installer
+          if ((Get-FileHash -Algorithm SHA256 $installer).Hash -ne "68054b2c7d02595580bd62ad697130fba586b082cade2b52a941c9aac8bab69a") {
+            throw "Blood installer SHA-256 mismatch"
+          }
+          & $installer -Version $env:BLOOD_VERSION -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" >> $env:GITHUB_ENV
+          "VEIN_HOME=$env:RUNNER_TEMP\vein-cache" >> $env:GITHUB_ENV
 
-      - name: Fetch locked packages & check
+      - name: Fetch locked packages, check & lint
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          blood --version
+          $PSNativeCommandUseErrorActionPreference = $true
+          $banner = blood --version
+          Write-Host $banner
+          if (($banner -split ' ')[1] -ne $env:BLOOD_VERSION) { throw "Unexpected Blood version" }
           blood pkg fetch
+          git diff --exit-code HEAD -- package.lock
           blood check
+          blood lint
 
       - name: Release build & native Windows execution + SHA-256 parity
         shell: pwsh
+        env:
+          VEIN_BLOOD_BIN: blood
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           blood build --release vein_cli.main -o vein.exe
           .\vein.exe --version
           .\vein.exe doctor

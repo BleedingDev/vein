@@ -137,3 +137,72 @@ test "vein_runtime compiler discovery never looks in the working directory" {
         provide { std.sys.Env.Overlay(patch) } { check_discovery(root)? }
     }
 }
+
+priv fn check_stock_install(cache: DigestCache, compiler: Compiler) -> ToolchainState needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, PathError } {
+    let candidates = toolchain_candidates(compiler)
+    candidates.host = []
+    let index = toolchain_index(cache, candidates)
+    measure_candidates(candidates, move index)?
+}
+
+test "vein_runtime stock toolchain identity follows compiler and std bytes across install roots" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-stock")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.sys.Fs.resolve(t.path())?
+        let cache = DigestCache.with_window(std.path.join(root, "cache"), 0)
+        let direct = Compiler { path: std.path.join(root, "toolchains/v0.0.23/blood") }
+        let shared = Compiler { path: std.path.join(root, "prefix/bin/blood") }
+        let versioned = Compiler { path: std.path.join(root, "other/bin/blood-0.0.23") }
+        let beside = std.path.join(root, "toolchains/v0.0.23/std-store")
+        let installed = std.path.join(root, "prefix/share/blood/std-store")
+        let named = std.path.join(root, "other/bin/std-store-0.0.23")
+        for path in [direct.path.clone(), shared.path.clone(), versioned.path.clone()] {
+            check_write(path, "blood 0.0.23 build A")?
+        }
+        for dir in [beside.clone(), installed.clone(), named.clone()] {
+            check_write(std.path.join(dir, "sysroot.k2"), "manifest A")?
+            check_write(std.path.join(dir, "packs/std"), "pack A")?
+        }
+        let first = check_stock_install(cache, direct)?
+        let relocated = check_stock_install(cache, shared)?
+        assert first.digest == relocated.digest && first.marks != relocated.marks
+        assert check_stock_install(cache, versioned)?.digest == first.digest
+        check_write(shared.path, "blood 0.0.23 build B")?
+        assert check_stock_install(cache, shared)?.digest != first.digest
+        check_write(shared.path, "blood 0.0.23 build A")?
+        assert check_stock_install(cache, shared)?.digest == first.digest
+        check_write(std.path.join(installed, "sysroot.k2"), "manifest B")?
+        assert check_stock_install(cache, shared)?.digest != first.digest
+        check_write(std.path.join(named, "packs/std"), "pack B")?
+        assert check_stock_install(cache, versioned)?.digest != first.digest
+    }
+}
+
+test "vein_runtime stock toolchain hashes each std choice by content even when stores alias" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-choices")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.sys.Fs.resolve(t.path())?
+        let cache = DigestCache.with_window(std.path.join(root, "cache"), 0)
+        let compiler = Compiler { path: std.path.join(root, "bin/blood") }
+        let plain = std.path.join(root, "bin/std-store")
+        let shared = std.path.join(root, "share/blood/std-store")
+        check_write(compiler.path, "blood 0.0.23")?
+        check_write(std.path.join(shared, "sysroot.k2"), "std A")?
+        let single = check_stock_install(cache, compiler)?.digest
+        std.sys.Fs.symlink(shared, plain)?
+        let alias = check_stock_install(cache, compiler)?
+        assert alias.digest != single
+        std.sys.Fs.remove(plain)?
+        check_write(std.path.join(plain, "sysroot.k2"), "std A")?
+        let copied = check_stock_install(cache, compiler)?
+        assert copied.digest == alias.digest && copied.marks != alias.marks
+        check_write(std.path.join(plain, "sysroot.k2"), "std B")?
+        let changed = check_stock_install(cache, compiler)?.digest
+        assert changed != alias.digest
+        check_write(std.path.join(plain, "sysroot.k2"), "std A")?
+        check_write(std.path.join(shared, "sysroot.k2"), "std B")?
+        assert check_stock_install(cache, compiler)?.digest != changed
+    }
+}

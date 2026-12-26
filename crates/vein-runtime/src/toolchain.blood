@@ -300,7 +300,13 @@ priv fn install_rules(relinked: bool) -> WalkRules {
     WalkRules { names: [], hidden: [], untraced: [], workspace: false, relinked }
 }
 
-priv fn tree_of(mut index: DigestIndex, dir: str, part: str, relinked: bool, mut measure: Measure) -> vein_core.Digest needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, PathError } {
+@derive(Copy)
+priv struct InstallTree {
+    digest: vein_core.Digest
+    sysroot: bool
+}
+
+priv fn tree_of(mut index: DigestIndex, dir: str, part: str, relinked: bool, mut measure: Measure) -> InstallTree needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, PathError } {
     let rules = install_rules(relinked)
     let found = WorkspaceSnapshot.take(mut index, dir, rules)?
     let names: Vec<str> = []
@@ -312,7 +318,7 @@ priv fn tree_of(mut index: DigestIndex, dir: str, part: str, relinked: bool, mut
     for mark in found.marks {
         measure.marks.push("$part|$mark")
     }
-    found.tree
+    InstallTree { digest: found.tree, sysroot: found.files.contains("sysroot.k2") }
 }
 
 priv fn measure_absent(mut index: DigestIndex, path: str, mut measure: Measure) {
@@ -328,42 +334,45 @@ priv fn measure_share(mut index: DigestIndex, dir: str, mut measure: Measure) ne
     }
     let tree = tree_of(mut index, dir, "share", false, mut measure)?
     measure.hasher.str("share")
-    measure.hasher.digest(tree)
+    measure.hasher.digest(tree.digest)
 }
 
-priv fn measure_std_dir(mut index: DigestIndex, input: StdInput, mut measure: Measure, mut walked: Map<str, str>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, PathError } {
+priv fn measure_std_dir(mut index: DigestIndex, input: StdInput, mut measure: Measure, mut walked: Map<str, InstallTree>) -> Option<InstallTree> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, PathError } {
     if !is_directory(input.path) {
-        measure.hasher.str("absent")
         measure_absent(mut index, input.path, mut measure)
-        return
+        return .None
     }
     let real = std.sys.Fs.resolve(input.path)?
     measure.marks.push("${input.label}|${input.path}|$real")
-    if walked.get_cloned(real) is .Some(first) {
-        measure.hasher.str("same")
-        measure.hasher.str(first)
-        return
-    }
+    if walked.get_cloned(real) is .Some(tree) { return .Some(tree) }
     let tree = tree_of(mut index, real, input.label, true, mut measure)?
-    measure.hasher.str("tree")
-    measure.hasher.digest(tree)
-    walked.insert(real.clone(), input.label.clone())
+    walked.insert(real.clone(), tree)
+    .Some(tree)
 }
 
-priv fn measure_std_inputs(mut index: DigestIndex, inputs: Vec<StdInput>, mut measure: Measure) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, PathError } {
-    let walked: Map<str, str> = Map.new()
-    for input in inputs {
-        measure.hasher.str(input.label)
+priv fn measure_std_inputs(mut index: DigestIndex, candidates: Candidates, mut measure: Measure) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, PathError } {
+    let walked: Map<str, InstallTree> = Map.new()
+    let stores: Vec<(str, InstallTree)> = []
+    let pointed = false
+    for input in candidates.std_inputs {
         if input.pointer {
             if measure_file(mut index, input.path, mut measure)? is .Some(digest) {
-                measure.hasher.str("pointer")
+                pointed = true
+                measure.hasher.str(input.label)
                 measure.hasher.digest(digest)
-            } else {
-                measure.hasher.str("absent")
             }
-        } else {
-            measure_std_dir(mut index, input, mut measure, mut walked)?
+        } else if measure_std_dir(mut index, input, mut measure, mut walked)? is .Some(tree) {
+            stores.push((input.label.clone(), tree))
         }
+    }
+    let name = leaf_name(candidates.compiler)
+    let stock = name == "blood" || name == "blood.exe" || exe_suffix(candidates.compiler).is_some()
+    measure.hasher.str("std-stores")
+    measure.hasher.count(stores.len())
+    for (label, tree) in stores {
+        let single = stock && !pointed && stores.len() == 1 && tree.sysroot
+        measure.hasher.str(if single { "stock" } else { label.clone() })
+        measure.hasher.digest(tree.digest)
     }
 }
 
@@ -402,7 +411,7 @@ priv fn measure_candidates(candidates: Candidates, move loaded: DigestIndex) -> 
         measure.hasher.digest(digest)
     }
     measure_share(mut index, candidates.share, mut measure)?
-    measure_std_inputs(mut index, candidates.std_inputs, mut measure)?
+    measure_std_inputs(mut index, candidates, mut measure)?
     for tool in candidates.host {
         let real = resolved_tool(tool.path)?
         measure.marks.push("candidate|${tool.path}|$real")

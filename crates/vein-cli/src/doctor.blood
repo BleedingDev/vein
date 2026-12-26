@@ -165,6 +165,11 @@ pub fn run_doctor(root: Option<str>) -> Report needs { std.os.Libc, std.sys.Proc
     host_into(mut report)
     compiler_into(root, mut report)
     store_into(root, mut report)
-    remote_into(mut report)
+    try {
+        let patch = client_config()?
+        provide { std.sys.Env.Overlay(patch) } { remote_into(mut report) }
+    } catch {
+        e => report.line("remote: warning: ${client_warning(e)}"),
+    }
     report
 }

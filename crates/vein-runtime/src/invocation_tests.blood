@@ -1,0 +1,85 @@
+namespace vein_runtime
+
+test "vein_runtime external Blood cache locations share results but CPU changes and explicit stores do not" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-cache-env")?
+        defer std.test.TempDir.close_quiet(move t)
+        let on = check_bench(t.path(), true)?
+        let first = std.path.join(t.path(), "first-cache")
+        let second = std.path.join(t.path(), "other-cache")
+        vein_sys.ensure_private_dir(first)?
+        let initial = check_under(on, [("BLOOD_CACHE_DIR", first.clone()), ("BLOOD_CPU", "generic")], "check")?
+        check_that(initial.starts_with("miss exit=0"), initial)?
+        let moved = check_under(on, [("BLOOD_CACHE_DIR", second.clone()), ("BLOOD_CPU", "generic")], "check")?
+        check_that(moved.starts_with("hit exit=0"), moved)?
+        let changed = check_under(on, [("BLOOD_CACHE_DIR", second.clone()), ("BLOOD_CPU", "native")], "check")?
+        check_that(changed.starts_with("miss exit=0"), changed)?
+        let explicit = check_under(on, [("BLOOD_DB", first.clone()), ("BLOOD_CPU", "generic")], "check")?
+        check_that(explicit.starts_with("bypass exit=0") && explicit.contains("BLOOD_DB"), explicit)?
+        let lint = check_under(on, [("BLOOD_NO_VERDICT_CACHE", "1")], "lint")?
+        check_that(lint.starts_with("bypass exit=0") && lint.contains("BLOOD_NO_VERDICT_CACHE"), lint)?
+        let internal = check_under(on, [("BLOOD_CACHE_DIR", std.path.join(on.ws, "cache")), ("BLOOD_CPU", "generic")], "check")?
+        check_that(internal.starts_with("bypass exit=0") && internal.contains("BLOOD_CACHE_DIR"), internal)?
+    }
+}
+
+test "vein_runtime cache overrides cannot enter a nested project's worktree through a missing leaf or symlink" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-cache-boundary")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(t.path())?
+        let tree = std.path.join(base, "tree")
+        let root = std.path.join(tree, "project")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(std.path.join(tree, ".git"))?
+        let outside = std.path.join(base, "tree-cache")
+        assert external_cache(root, outside)
+        for path in [root.clone(), std.path.join(tree, "cache"), "cache", "$outside/../cache", "$outside/.", "$outside ", "$outside\nentry"] {
+            assert !external_cache(root, path)
+        }
+        check_write(outside, "not a directory")?
+        assert !external_cache(root, outside)
+        if !vein_sys.is_windows() {
+            let alias = std.path.join(base, "alias")
+            std.sys.Fs.symlink(root, alias)?
+            assert !external_cache(root, std.path.join(alias, "new/cache"))
+        }
+    }
+}
+
+test "vein_runtime verification, fresh execution and auxiliary outputs cannot be replayed" {
+    provide { std.os.Libc, std.sys.Host } {
+        for (name, value) in [("BLOOD_VERIFY", "dirty"), ("BLOOD_VERIFY", "full"), ("BLOOD_QUERY_V2_COLD", "1"), ("BLOOD_RT_NOCACHE", "1"), ("BLOOD_DEV_FRESH", "1"), ("BLOOD_KEEP_STAGE", "1"), ("BLOOD_DEV_STATS", "stats"), ("BLOOD_BUDGET_AUDIT", "audit"), ("BLOOD_PKG_CACHE", "packages")] {
+            let env = std.sys.EnvMap.from([(name.clone(), value.clone())])?
+            provide { std.sys.Env.Fixed(move env) } {
+                assert untrackable_env(".") == .Some(name.clone())
+            }
+        }
+    }
+}
+
+priv fn check_relocated_args(root: str, verb: str, target: str) -> (str, Vec<vein_core.ArgToken>) fails { Declined } {
+    let args: Vec<str> = [verb.clone(), std.path.join(root, target)]
+    let .Cacheable(found) = classify(args.view_of()) else { fail Declined { why: "target refused" } }
+    let checkout = Checkout { root: root.clone(), cwd_rel: "" }
+    (found.entry.clone(), key_tokens(checkout, args.view_of()))
+}
+
+test "vein_runtime absolute source targets key the workspace-relative path once" {
+    let first = if vein_sys.is_windows() { "C:/first" } else { "/first" }
+    let other = if vein_sys.is_windows() { "D:/other" } else { "/other" }
+    for verb in ["check", "lint"] {
+        let base = check_relocated_args(first, verb, "src/a.blood")?
+        assert base == check_relocated_args(other, verb, "src/a.blood")?
+        assert base != check_relocated_args(other, verb, "src/b.blood")?
+    }
+}
+
+test "vein_runtime store selectors, unsafe modes and ambiguous output arguments bypass" {
+    for command in ["--db db check", "build --db=other", "--slot alt check", "lint --store-branch=alt", "check --frozen", "lint --fix", "build --pgo=use=profile", "build --guard=underflow", "build --format=json", "--format json build", "build -o --db", "build -o a -o b", "build --emit-header=", "test --last", "test --failed", "test --update"] {
+        let args = command.split(" ")
+        assert classify(args.view_of()) is .Bypass(_)
+    }
+    let build: Vec<str> = ["--format=json", "build", "app.main", "-o", "app"]
+    assert classify(build.view_of()) is .Cacheable(found) && found.json && found.entry == "app.main"
+}

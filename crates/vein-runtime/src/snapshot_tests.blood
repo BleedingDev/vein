@@ -1,0 +1,89 @@
+namespace vein_runtime
+
+priv const WORKSPACE_MODULE: str = "namespace tiny\n\npub fn answer() -> u8 { 1 }\n"
+
+test "vein_runtime a workspace.blood module is portable source, not a checkout boundary" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-module")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.sys.Fs.resolve(t.path())?
+        let store = check_store(std.path.join(root, "home"))?
+        let first = std.path.join(root, "first")
+        let other = std.path.join(root, "other")
+        for ws in [first.clone(), other.clone()] {
+            check_fixture(ws)?
+            let src = std.path.join(ws, "src")
+            check_write(std.path.join(src, "workspace.blood"), WORKSPACE_MODULE)?
+            let checkout = Checkout.discover(src)?
+            assert checkout.root == ws && checkout.cwd_rel == "src"
+            refuse_outside_operands(ws, ws, ["check", "src"])?
+        }
+        let cold = check_run(store, first, "check")?
+        assert cold.disposition == .Miss && cold.exit_code == 0 && cold.note == ""
+        assert check_run(store, other, "check")?.disposition == .Hit
+
+        let module = std.path.join(other, "src/workspace.blood")
+        check_write(module, WORKSPACE_MODULE.replace("{ 1 }", "{ 2 }"))?
+        assert check_run(store, other, "check")?.disposition == .Miss
+        check_write(module, "/// nested\nWorkspace { members: [")?
+        assert Checkout.discover(std.path.join(other, "src"))?.root == std.path.join(other, "src")
+        let refused = check_run(store, other, "check")?
+        assert refused.disposition == .Bypass && refused.note.contains("unbalanced braces")
+    }
+}
+
+test "vein_runtime worktree replay follows uncommitted package, workspace and lock bytes" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-worktree")?
+        defer std.test.TempDir.close_quiet(move t)
+        let on = check_bench(t.path(), false)?
+        let other = std.path.join(parent_of(on.ws), "other")
+        check_fixture(other)?
+        let package = "Package { name: \"tiny\", deps: [Dep { name: \"schedule\", source: .Blood, caps: [.Clock] }] }\n"
+        let lock = "Lock { deps: [LockedDep { name: \"schedule\", commit: \"1111111111111111111111111111111111111111\", hash: \"blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", path: \"pkg/schedule\", caps: [.Clock] }] }\n"
+        for ws in [on.ws.clone(), other.clone()] {
+            check_write(std.path.join(ws, "package.blood"), package)?
+            check_write(std.path.join(ws, "package.lock"), lock)?
+        }
+        check_write(std.path.join(on.ws, ".git/HEAD"), "first\n")?
+        check_write(std.path.join(other, ".git"), "gitdir: ../metadata/other\n")?
+        assert check_in(on, "check").starts_with("miss exit=0")
+        on.ws = other.clone()
+        assert check_in(on, "check").starts_with("hit exit=0")
+        for (name, text, edited) in [
+            ("package.blood", package.clone(), package.replace(".Clock", ".Random")),
+            ("workspace.blood", FIXTURE_WORKSPACE, "Workspace { members: [\".\"], default: [\".\"] }\n"),
+            ("package.lock", lock.clone(), lock.replace("blake3:a", "blake3:b")),
+        ] {
+            let path = std.path.join(other, name)
+            check_write(path, edited)?
+            check_that(check_in(on, "check").starts_with("miss exit=0"), "uncommitted $name changed")?
+            check_write(path, text)?
+            check_that(check_in(on, "check").starts_with("hit exit=0"), "original $name restored")?
+        }
+        std.sys.Fs.remove(std.path.join(other, "package.lock"))?
+        assert check_in(on, "check").starts_with("miss exit=0")
+    }
+}
+
+test "vein_runtime an output exclusion cannot hide a compiler input" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-overlap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = std.path.join(t.path(), "ws")
+        check_fixture(ws)?
+        check_write(std.path.join(ws, "package.lock"), "Lock { deps: [] }\n")?
+        let index = DigestIndex.load(DigestCache.open(std.path.join(t.path(), "cache")), "index", ws)
+        for rel in ["src/main.blood", "package.blood", "workspace.blood", "package.lock"] {
+            let rules = WalkRules { names: [], hidden: [], untraced: [std.path.join(ws, rel)], sources_only: true }
+            let refused = try {
+                let _ = WorkspaceSnapshot.take(mut index, ws, rules)?
+                false
+            } catch {
+                PathError { path } => path == std.path.join(ws, rel),
+                _ => ?,
+            }
+            assert refused
+        }
+    }
+}

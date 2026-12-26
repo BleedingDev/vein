@@ -9,13 +9,20 @@ pub struct Declined {
     pub why: str
 }
 
-priv fn has_file(dir: str, name: str) -> bool needs { std.sys.Fs } {
-    path_exists(std.path.join(dir, name))
+priv fn has_manifest(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(dir, name)
+    let meta = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => return !(kind is .NotFound || kind is .NotDir),
+    }
+    if meta.kind is .Dir { return false }
+    if name != vein_core.WORKSPACE_MANIFEST_NAME || !(meta.kind is .File) || meta.len > MANIFEST_MAX_BYTES { return true }
+    let text = std.sys.Fs.read_text(path) catch { _ => return true }
+    is_workspace_manifest(text)
 }
 
 priv fn nearest_with(start: str, name: str) -> Option<str> needs { std.sys.Fs } {
     loop (dir: str = start.clone()) {
-        if has_file(dir, name) { return .Some(dir.clone()) }
+        if has_manifest(dir, name) { return .Some(dir.clone()) }
         let up = parent_of(dir)
         if up == dir || up == "." { return .None }
         continue(up)
@@ -28,9 +35,9 @@ pub fn Checkout.discover(cwd: str) -> Checkout needs { std.sys.Fs } fails { Decl
     } catch {
         e => fail Declined { why: "cannot resolve working directory: $e" },
     }
-    let found = match nearest_with(here, "workspace.blood") {
+    let found = match nearest_with(here, vein_core.WORKSPACE_MANIFEST_NAME) {
         .Some(dir) => Option.Some(dir.clone()),
-        .None => nearest_with(here, "package.blood"),
+        .None => nearest_with(here, vein_core.PACKAGE_MANIFEST_NAME),
     }
     let .Some(root) = found else { fail Declined { why: "not inside a Blood package" } }
     let .Some(cwd_rel) = below(root, here) else { fail Declined { why: "working directory is outside the workspace" } }
@@ -74,7 +81,7 @@ priv fn refuse_outside_operands(root: str, here: str, args: [str]) needs { std.s
             e => fail Declined { why: "cannot resolve operand: $e" },
         }
         if below(root, real).is_none() { fail Declined { why: "operand is outside the workspace: $arg" } }
-        if real != root && has_file(real, "workspace.blood") { fail Declined { why: "operand is another workspace: $arg" } }
+        if real != root && has_manifest(real, vein_core.WORKSPACE_MANIFEST_NAME) { fail Declined { why: "operand is another workspace: $arg" } }
     }
 }
 

@@ -1,0 +1,82 @@
+namespace vein_runtime
+
+priv const FLIGHT_GATE: str = "#!/bin/sh\ntools=$$(dirname \"$$0\")\necho run >> \"$$tools/calls\"\n: > \"$$tools/started\"\ni=0\nwhile [ -e \"$$tools/hold\" ]; do\n  [ $$i -lt 1000 ] || exit 99\n  sleep 0.01\n  i=$$((i+1))\ndone\nif [ -e \"$$tools/fail-once\" ]; then rm \"$$tools/fail-once\"; exit 7; fi\n"
+
+priv layer ReleaseOnFlightWait(move flight: str, move hold: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        try {
+            std.sys.Fs.lock(fd, how)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .WouldBlock && path_exists(hold) && std.sys.Fs.stat_fd(fd)?.file_id() == std.sys.Fs.stat(flight)?.file_id() {
+                    std.sys.Fs.remove(hold)?
+                }
+                fail std.sys.io(kind, path)
+            },
+        }
+    }
+    ..
+}
+
+priv fn check_worktree_flight(fail_once: bool) needs { std.os.Libc, std.sys.Host } fails { std.sys.IoError, std.os.Errno, std.Malformed, StoreError, DriverError, Declined, CheckFailed } {
+    let t = std.test.TempDir.with_prefix("vein-worktree-flight")?
+    defer std.test.TempDir.close_quiet(move t)
+    let home = std.path.join(t.path(), "home")
+    let store = CasStore.open(home)?
+    let first = std.path.join(t.path(), "first")
+    let second = std.path.join(t.path(), "second")
+    check_fixture(first)?
+    check_fixture(second)?
+    let tools = std.path.join(t.path(), "tools")
+    let compiler = check_tool(tools, "blood", "$FLIGHT_GATE$COPYING_COMPILER")?
+    let hold = std.path.join(tools, "hold")
+    let said = std.path.join(t.path(), "producer")
+    check_write(hold, "")?
+    if fail_once { check_write(std.path.join(tools, "fail-once"), "")? }
+    check_settle()
+    provide { std.sys.Env.Overlay(check_quiet_patch(compiler)?) } {
+        let job = check_job(store, second)?
+        let index = DigestIndex.load(store.digest_cache(), "index", job.checkout.root)
+        let probe = check_prepare(job, mut index)?.probe
+        provide { std.sys.ProcSys, std.test.TrapChild } {
+            let pid = std.r#test.TrapChild.fork()?
+            if pid == 0 {
+                let _: Result<(), std.sys.IoError> = try check_write(said, check_fake(home, first, compiler, "build", "60000"))
+                std.sys.ProcSys._exit(0)
+            }
+            defer check_end_process(pid)
+            check_that(check_appears(std.path.join(tools, "started"), 3000), "producer did not start")?
+            let follower = provide { ReleaseOnFlightWait(flight_path(store, probe), hold.clone()) } {
+                check_fake(home, second, compiler, "build", "60000")
+            }
+            check_that(!path_exists(hold), "second worktree did not wait on the producer's flight")?
+            check_that(check_appears(said, 3000), "producer did not finish")?
+            let producer = check_read(said)?
+            if fail_once {
+                check_that(producer.starts_with("miss exit=7") && follower.starts_with("miss exit=0"), "$producer / $follower")?
+                check_that(!path_exists(std.path.join(first, "tiny")), "failed producer installed an output")?
+            } else {
+                check_that(producer.starts_with("miss exit=0") && follower.starts_with("coalesced exit=0"), "$producer / $follower")?
+                check_that(check_read(std.path.join(first, "tiny"))? == FIXTURE_MAIN, "wrong producer output")?
+            }
+        }
+        check_that(check_read(std.path.join(second, "tiny"))? == FIXTURE_MAIN, "wrong follower output")?
+        check_that(check_generations(store)? == 1, "expected one successful generation")?
+        let later = check_fake(home, first, compiler, "build", "60000")
+        check_that(later.starts_with("hit exit=0") && check_read(std.path.join(first, "tiny"))? == FIXTURE_MAIN, later)?
+        let expected: u64 = if fail_once { 2 } else { 1 }
+        check_that(check_calls(tools) == expected, "compiler ran ${check_calls(tools)} times instead of $expected")?
+    }
+}
+
+test "vein_runtime singleflight builds once and installs both independent worktree outputs" {
+    provide { std.os.Libc, std.sys.Host } {
+        check_worktree_flight(false)?
+    }
+}
+
+test "vein_runtime singleflight retries a failed producer in the waiting worktree" {
+    provide { std.os.Libc, std.sys.Host } {
+        check_worktree_flight(true)?
+    }
+}

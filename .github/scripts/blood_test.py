@@ -21,7 +21,6 @@ def main():
             "blood",
             "test",
             "--json",
-            "--timeout=vein_runtime.vein_runtime driver replays the first run of a worktree hydrated with verdicts=60",
             *sys.argv[1:],
         ],
         capture_output=True,

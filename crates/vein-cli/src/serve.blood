@@ -171,9 +171,8 @@ pub fn run_serve(bind: Bind, dir: str, tokens: ServeTokens) -> u8 needs { std.sy
         }
     }
     let shown: str = opened.root()
-    let worker = vein_runtime.probe_worker_identity(opened)
     try {
-        serve_at(bind, shown, tokens, worker)?
+        serve_at(bind, shown, tokens, .None)?
     } catch {
         std.sys.IoError { kind, .. } => {
             complain("cannot serve: cannot watch for signals: ${std.sys.IoKind.message(kind)}")

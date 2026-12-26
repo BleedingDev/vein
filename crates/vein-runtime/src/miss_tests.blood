@@ -418,7 +418,7 @@ test "vein_runtime no snapshot after a disturbed compile or in an ephemeral run"
             let swapped = check_snapshots("check", "echo 'tool two' > \"$$tools/blood-dev\"\n", "", ordinary)?
             check_that(swapped.0 == 0 && swapped.1 == "the toolchain changed while the compiler ran", "swapped: ${swapped.1}")?
             let unvouched = check_snapshots("test", "", "", ordinary)?
-            check_that(unvouched.0 == 1 && unvouched.1.contains("not every test verdict"), "unvouched: ${unvouched.1}")?
+            check_that(unvouched.0 == 0 && unvouched.1.contains("Blood decides"), "unvouched: ${unvouched.1}")?
             let disturbed = check_snapshots("test", "echo '// touched' >> src/main.blood\n", "", ordinary)?
             check_that(disturbed.0 == 0, "a disturbed test run: ${disturbed.1}")?
             check_that(check_snapshots("check", "", "1", ordinary)?.0 == 0, "ephemeral")?

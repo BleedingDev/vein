@@ -172,11 +172,15 @@ priv fn check_odd_env() -> std.sys.EnvMap fails { std.Malformed } {
         check_entry("BLOOD_PROFILE_STATS_FD", "9"),
         check_entry("BLOOD_PROFILE_ALLOC_SITES", "1"),
         check_entry("BLOOD_PROFILE_STATS_PPID", "2"),
+        check_entry("VEIN_REMOTE_TOKEN", "private"),
+        check_entry("VEIN_SERVE_TOKEN", "private"),
+        check_entry("VEIN_SERVE_WRITE_TOKEN", "private"),
+        check_entry("VEIN_WORKERS_TOKEN", "private"),
         check_entry("VEIN_SYS_KEPT", "kept"),
     ])?
 }
 
-test "vein_sys children never inherit non-UTF-8 entries or profiler channels" {
+test "vein_sys children never inherit cache credentials, non-UTF-8 entries or profiler channels" {
     provide { std.sys.Host } {
         let map = check_odd_env()?
         provide { std.sys.Env.Fixed(move map) } {

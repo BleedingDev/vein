@@ -10,14 +10,14 @@ priv fn check_program(dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Cl
 
 priv fn check_clean_env() -> std.sys.EnvPatch {
     let patch = std.sys.EnvPatch.new()
-    for name in ["BLOOD_DAEMON", "VEIN_DAEMON", "VEIN_DAEMON_SHARED", "VEIN_DRIVER", "VEIN_BLOOD_BIN", "VEIN_REMOTE_URL", "VEIN_LIB_BUNDLE", "VEIN_LIB_BUNDLE_ROOT", "CCC_OVERRIDE_OPTIONS", "AGENT", "COLUMNS"] {
+    for name in ["BLOOD_DAEMON", "VEIN_DAEMON", "VEIN_DAEMON_SHARED", "VEIN_DRIVER", "VEIN_BLOOD_BIN", "HOME", "VEIN_REMOTE_URL", "VEIN_REMOTE_TOKEN", "VEIN_REMOTE_WRITE", "VEIN_REMOTE_ALLOW_INSECURE_HTTP", "VEIN_REMOTE_ALLOW_INSECURE_TOKEN", "VEIN_LIB_BUNDLE", "VEIN_LIB_BUNDLE_ROOT", "CCC_OVERRIDE_OPTIONS", "AGENT", "COLUMNS"] {
         patch = patch.unset(name)
     }
     patch
 }
 
 priv fn check_doctor_with(dir: str, settings: [(str, str)]) -> Report needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.Malformed } {
-    let patch = check_clean_env()
+    let patch = check_clean_env().set("HOME", dir)?
     for setting in settings {
         patch = patch.set(setting.0, setting.1)?
     }
@@ -206,5 +206,27 @@ test "vein_cli doctor reports the token the remote would really use and never pr
         let served = check_doctor_with(dir, [("VEIN_BLOOD_BIN", stock.clone()), ("VEIN_REMOTE_URL", "http://127.0.0.1:1/?key=hunter2"), ("VEIN_REMOTE_TOKEN", "hunter2"), ("VEIN_REMOTE_WRITE", "1")])?.text()
         assert served.contains("\nremote: http://127.0.0.1:1/ (read-write, token set)\nremote health: warning: unreachable\n")
         assert !served.contains("hunter2")
+    }
+}
+
+test "vein_cli doctor applies per-user cache settings without exposing secrets or relaxing HTTP policy" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-doctor-client")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let stock = check_program(dir, "blood")?
+        let settings = [("VEIN_BLOOD_BIN", stock.clone())]
+        let _ = check_client_file(dir, "file://$dir\nreader\nwriter\n")?
+        let active = check_doctor_with(dir, settings)?.text()
+        assert active.contains("remote: file://$dir (read-write, no token)")
+        assert !active.contains("reader") && !active.contains("writer")
+        let _ = check_client_file(dir, "http://cache.example\nreader\nwriter")?
+        let refused = check_doctor_with(dir, settings)?.text()
+        assert refused.contains("remote: warning: refusing to send VEIN_REMOTE_TOKEN")
+        assert !refused.contains("reader") && !refused.contains("writer")
+        let _ = check_client_file(dir, "invalid\nreader\nwriter")?
+        let malformed = check_doctor_with(dir, settings)?.text()
+        assert malformed.contains("remote: warning: ignoring ~/.config/vein/remote")
+        assert !malformed.contains("reader") && !malformed.contains("writer")
     }
 }

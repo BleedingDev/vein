@@ -187,14 +187,43 @@ priv fn oversized_blob(store: CasStore, digest: vein_core.Digest) -> bool needs 
     }
 }
 
-priv fn read_object(store: CasStore, kind: RemoteKind, digest: vein_core.Digest) -> Answer needs { std.sys.Fs } {
+priv fn servable_blob(store: CasStore, digest: vein_core.Digest) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    !oversized_blob(store, digest) && store.has_blob(digest)
+}
+
+priv fn generation_complete(store: CasStore, generation: vein_core.Generation) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for blob in generation.required_blobs() {
+        if !servable_blob(store, blob) { return false }
+    }
+    true
+}
+
+priv fn publishable_for_probe(store: CasStore, digest: vein_core.Digest, probe: vein_core.ProbeId) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        let generation = store.load_generation(digest)?
+        generation.probe == probe && generation_complete(store, generation)
+    } catch {
+        StoreError.Missing { .. } | StoreError.Corrupt { .. } | StoreError.BadRecord { .. } => false,
+        e => fail e,
+    }
+}
+
+priv fn read_object(store: CasStore, kind: RemoteKind, digest: vein_core.Digest) -> Answer needs { std.sys.Fs, std.sys.Clock } {
     if kind is .Blob && oversized_blob(store, digest) { return answer(404, "not found") }
     try {
         match kind {
             .Blob => Answer { status: 200, body: store.get_blob(digest)? },
-            .Generation => Answer { status: 200, body: vein_core.encode_generation(store.load_generation(digest)?) },
+            .Generation => {
+                let generation = store.load_generation(digest)?
+                if !generation_complete(store, generation) { return answer(404, "not found") }
+                Answer { status: 200, body: vein_core.encode_generation(generation) }
+            }
             .Probe => {
-                let index = store.probe_index(vein_core.ProbeId { digest })
+                let probe = vein_core.ProbeId { digest }
+                let index = vein_core.ProbeIndex.new()
+                for entry in oldest_first(store.probe_index(probe)) {
+                    if publishable_for_probe(store, entry, probe)? { index.record(entry) }
+                }
                 if index.generations().len() == 0 {
                     answer(404, "not found")
                 } else {
@@ -221,27 +250,16 @@ priv fn keep_past_gc(store: CasStore, digest: vein_core.Digest) needs { std.sys.
     if stale { touch_quiet(path) }
 }
 
-priv fn commit_generation(store: CasStore, digest: vein_core.Digest, body: [u8]) -> Answer needs { std.sys.Fs } fails { StoreError } {
+priv fn commit_generation(store: CasStore, digest: vein_core.Digest, body: [u8]) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let generation = try {
         vein_core.decode_generation(body)?
     } catch {
         e => return answer(400, "undecodable generation: ${e.render()}"),
     }
     if generation.digest() != digest { return answer(400, "generation does not match its name") }
-    for blob in generation.required_blobs() {
-        if !path_exists(store.blob_path(blob)) { return answer(409, "generation refers to a missing blob") }
-    }
+    if !generation_complete(store, generation) { return answer(409, "generation refers to an unavailable blob") }
     let _ = store.put_generation(generation)?
     answer(201, "stored")
-}
-
-priv fn names_probe(store: CasStore, digest: vein_core.Digest, probe: vein_core.ProbeId) -> bool needs { std.sys.Fs } fails { StoreError } {
-    try {
-        store.load_generation(digest)?.probe == probe
-    } catch {
-        StoreError.Missing { .. } | StoreError.Corrupt { .. } | StoreError.BadRecord { .. } => false,
-        e => fail e,
-    }
 }
 
 priv fn commit_object(store: CasStore, kind: RemoteKind, digest: vein_core.Digest, body: [u8]) -> Answer needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreError } {
@@ -262,7 +280,7 @@ priv fn commit_object(store: CasStore, kind: RemoteKind, digest: vein_core.Diges
             let probe = vein_core.ProbeId { digest }
             let listed = oldest_first(index)
             for entry in listed {
-                if !names_probe(store, entry, probe)? { return answer(409, "probe index names a generation that is not stored for this probe") }
+                if !publishable_for_probe(store, entry, probe)? { return answer(409, "probe index requires complete generations for this probe") }
             }
             store.record_probes(probe, listed.view_of())?
             answer(201, "merged")
@@ -308,7 +326,7 @@ priv fn respond(store: CasStore, worker: Option<WorkerIdentity>, req: http.WireR
                 .Get => read_object(store, kind, digest),
                 .Head => {
                     if !(kind is .Blob) { return answer(405, "method not allowed") }
-                    if !oversized_blob(store, digest) && store.has_blob(digest) {
+                    if servable_blob(store, digest) {
                         keep_past_gc(store, digest)
                         answer(200, "")
                     } else {

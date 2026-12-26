@@ -1,0 +1,77 @@
+namespace vein_cli
+
+priv const CLIENT_CONFIG_BYTES: u64 = 16_384
+
+priv enum ClientConfigError {
+    Unsafe
+    Invalid
+}
+
+priv fn client_warning(e: ClientConfigError) -> str {
+    match e {
+        .Unsafe => "ignoring ~/.config/vein/remote: need your own directory (0700) and regular file (0600), no symlinks",
+        .Invalid => "ignoring ~/.config/vein/remote: expected URL, read token and optional write token on separate lines",
+    }
+}
+
+priv fn client_file(dir: str, owner: u32) -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed, ClientConfigError } {
+    let folder = std.os.DirFd.open_dir_nofollow(dir)?
+    defer std.os.DirFd.close_quiet(move folder)
+    let parent = folder.borrow().fstat()?
+    if std.sys.stat_uid(parent) != owner || std.sys.stat_mode(parent) & 0o7777 != 0o700 { fail ClientConfigError.Unsafe }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = folder.open_at_bytes(b"remote", flags, 0)?
+    defer std.sys.close_quiet(move fd)
+    let raw = fd.fstat()?
+    let file = std.sys.stat_meta(raw)
+    if std.sys.stat_uid(raw) != owner || !(file.kind is .File) || file.mode & 0o7777 != 0o600 { fail ClientConfigError.Unsafe }
+    std.sys.Fs.read_regular_bounded_fd(fd, CLIENT_CONFIG_BYTES)?.to_str()?
+}
+
+priv fn client_settings(text: str, allow_write: bool) -> std.sys.EnvPatch fails { ClientConfigError, std.Malformed } {
+    let lines = text.lines()
+    if lines.len() != 2 && lines.len() != 3 { fail ClientConfigError.Invalid }
+    for line in lines {
+        if line.is_empty() { fail ClientConfigError.Invalid }
+        for i in 0..line.len() {
+            if line.byte(i) <= 32 || line.byte(i) >= 127 { fail ClientConfigError.Invalid }
+        }
+    }
+    let url = lines[0]
+    if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file://")) { fail ClientConfigError.Invalid }
+    if url.contains(lines[1]) || (lines.len() == 3 && url.contains(lines[2])) { fail ClientConfigError.Invalid }
+    let write = allow_write && lines.len() == 3
+    std.sys.EnvPatch.new()
+        .set("VEIN_REMOTE_URL", url)?
+        .set("VEIN_REMOTE_TOKEN", if write { lines[2] } else { lines[1] })?
+        .set("VEIN_REMOTE_WRITE", if write { "1" } else { "0" })?
+}
+
+priv fn client_config() -> std.sys.EnvPatch needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { ClientConfigError } {
+    if std.sys.Env.var_bytes("VEIN_REMOTE_URL").is_some() || std.sys.Env.var_bytes("VEIN_REMOTE_TOKEN").is_some() {
+        return std.sys.EnvPatch.new()
+    }
+    let .Some(home) = vein_sys.user_home_dir() else { return std.sys.EnvPatch.new() }
+    let .Some(owner) = std.os.current_euid() else { return std.sys.EnvPatch.new() }
+    try {
+        let text = client_file(std.path.join(home, ".config/vein"), owner)?
+        let allow_write = std.sys.Env.var_bytes("VEIN_REMOTE_WRITE").is_none() || std.sys.Env.var("VEIN_REMOTE_WRITE") == .Some("1")
+        client_settings(text, allow_write)?
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { std.sys.EnvPatch.new() } else { fail ClientConfigError.Unsafe },
+        std.sys.IoError { .. } => fail ClientConfigError.Unsafe,
+        std.Malformed { .. } => fail ClientConfigError.Invalid,
+        _ => ?,
+    }
+}
+
+priv fn build_client_config() -> std.sys.EnvPatch needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    try {
+        client_config()?
+    } catch {
+        e => {
+            complain("warning: ${client_warning(e)}")
+            std.sys.EnvPatch.new()
+        }
+    }
+}

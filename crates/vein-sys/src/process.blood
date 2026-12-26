@@ -3,7 +3,10 @@ namespace vein_sys
 const SCRATCH_DIR_MODE: u32 = 448
 const SIGNAL_EXIT_BASE: i32 = 128
 const NS_PER_MS: u64 = 1_000_000
-const PROFILER_CHANNELS: [str; 3] = ["BLOOD_PROFILE_STATS_FD", "BLOOD_PROFILE_ALLOC_SITES", "BLOOD_PROFILE_STATS_PPID"]
+const PRIVATE_CHANNELS: [str; 7] = [
+    "BLOOD_PROFILE_STATS_FD", "BLOOD_PROFILE_ALLOC_SITES", "BLOOD_PROFILE_STATS_PPID",
+    "VEIN_REMOTE_TOKEN", "VEIN_SERVE_TOKEN", "VEIN_SERVE_WRITE_TOKEN", "VEIN_WORKERS_TOKEN",
+]
 
 pub struct EnvVar {
     pub name: str
@@ -160,8 +163,8 @@ priv fn decoded(bytes: [u8]) -> Option<str> {
     }
 }
 
-priv fn is_profiler_channel(name: str) -> bool {
-    for channel in PROFILER_CHANNELS {
+priv fn is_private_channel(name: str) -> bool {
+    for channel in PRIVATE_CHANNELS {
         if channel == name {
             return true
         }
@@ -172,7 +175,7 @@ priv fn is_profiler_channel(name: str) -> bool {
 pub fn non_utf8_env_name() -> Option<str> needs { std.sys.Env } {
     for entry in std.sys.Env.vars_bytes() {
         let name = decoded(entry.key.view_of())
-        if name is .Some(channel) && is_profiler_channel(channel) {
+        if name is .Some(channel) && is_private_channel(channel) {
             continue
         }
         if name is .None || decoded(entry.value.view_of()) is .None {
@@ -184,7 +187,7 @@ pub fn non_utf8_env_name() -> Option<str> needs { std.sys.Env } {
 
 pub fn raw_child_environment(spec: CommandSpec) -> std.sys.EnvMap needs { std.sys.Env } fails { ProcessError } {
     let env = std.sys.Env.snapshot()
-    for channel in PROFILER_CHANNELS {
+    for channel in PRIVATE_CHANNELS {
         env = std.sys.EnvMap.unset(move env, channel)
     }
     for dropped in spec.env_remove {
@@ -205,7 +208,7 @@ pub fn child_environment(spec: CommandSpec) -> Vec<str> needs { std.sys.Env } fa
     for entry in std.sys.Env.vars_bytes() {
         if decoded(entry.key.view_of()) is .Some(name) {
             if decoded(entry.value.view_of()) is .Some(value) {
-                if !overridden(spec, name) && !is_profiler_channel(name) {
+                if !overridden(spec, name) && !is_private_channel(name) {
                     entries.push("$name=$value")
                 }
             }

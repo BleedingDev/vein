@@ -70,7 +70,7 @@ pub fn prewarm_once(args: [str], cwd: str, store: CasStore) -> RunOutcome needs 
     prewarm(args, cwd, store, watch_settings()?)?
 }
 
-priv fn watched(args: [str], cwd: str, store: CasStore) -> Watched needs { std.sys.Fs, std.sys.Env } fails { WatchError } {
+priv fn watched(args: [str], cwd: str, store: CasStore) -> Watched needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { WatchError } {
     let found = cacheable(args)?
     try {
         let checkout = open_checkout(cwd)?

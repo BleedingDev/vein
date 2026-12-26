@@ -168,6 +168,9 @@ priv fn close_quietly(move watcher: std.sys.SignalWatcher) needs { std.sys.Signa
 
 priv fn supervise_until_signal(command: SupervisedCommand, leading: [str]) -> Supervision needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } fails { SuperviseError, std.sys.IoError } {
     let spec = vein_sys.CommandSpec.new(own_executable()?)
+    if command is .Watch && std.sys.Env.var("VEIN_REMOTE_TOKEN") is .Some(token) {
+        spec.env("VEIN_REMOTE_TOKEN", token)
+    }
     for arg in leading {
         spec.arg(arg)
     }

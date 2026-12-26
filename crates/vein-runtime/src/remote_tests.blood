@@ -131,3 +131,102 @@ test "vein_runtime remote cools down after an unreachable server" {
         assert !remote_cooling_down(store)
     }
 }
+
+test "vein_runtime remote read-only misses and refused pushes leave the share untouched" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-remote-read-only")?
+        defer std.test.TempDir.close_quiet(move t)
+        let local = CasStore.open(std.path.join(t.path(), "local"))?
+        let shared = std.path.join(t.path(), "shared")
+        let reader = parse_remote("file://$shared", "", false, false, false)?
+        assert check_pull(local, reader, "unit", true) == "nothing"
+        assert !path_exists(shared)
+        let digest = check_publish(local, "unit")?
+        assert check_push(local, reader, "unit", digest) == "remote refused: remote is read-only"
+        assert !path_exists(shared)
+    }
+}
+
+test "vein_runtime remote never publishes a partial transfer and retries the missing blob" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-remote-partial")?
+        defer std.test.TempDir.close_quiet(move t)
+        let local = CasStore.open(std.path.join(t.path(), "local"))?
+        let shared = CasStore.open(std.path.join(t.path(), "shared"))?
+        let config = parse_remote("file://${shared.root()}", "", false, false, false)?
+        let blob = shared.put_bytes(std.bytes.of_str("artifact").view_of())?
+        let generation = check_generation("unit", blob, 8)
+        generation.stderr = shared.put_bytes(std.bytes.of_str("warning").view_of())?
+        let digest = shared.put_generation(generation)?
+        shared.record_probe(generation.probe, digest)?
+        let blobs = generation.required_blobs()
+        let last = shared.blob_path(blobs[1])
+        let saved = std.path.join(t.path(), "saved")
+        std.sys.Fs.rename(last, saved)?
+        assert check_pull(local, config, "unit", true) == "nothing"
+        assert local.has_blob(blobs[0]) && !local.has_blob(blobs[1])
+        assert !path_exists(generation_path(local, digest))
+        assert local.probe_generations(generation.probe).is_empty()
+        std.sys.Fs.symlink(saved, last)?
+        assert check_pull(local, config, "unit", true) == "remote refused: expected a regular file"
+        assert local.probe_generations(generation.probe).is_empty()
+        std.sys.Fs.remove(last)?
+        std.sys.Fs.rename(saved, last)?
+        std.sys.Fs.remove(shared.blob_path(blobs[0]))?
+        assert check_pull(local, config, "unit", true) == "pulled"
+        assert local.probe_generations(generation.probe) == [digest]
+        assert local.has_blob(blobs[0]) && local.has_blob(blobs[1])
+    }
+}
+
+test "vein_runtime remote writer and read-only clients replay locally after the share goes offline" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-remote-offline")?
+        defer std.test.TempDir.close_quiet(move t)
+        let shared = std.path.join(t.path(), "shared")
+        let ws = std.path.join(t.path(), "ws")
+        check_fixture(ws)?
+        let tools = std.path.join(t.path(), "tools")
+        let compiler = check_compiler(tools)?
+        let ran = std.path.join(tools, "started-dev")
+        let out = std.path.join(ws, "tiny")
+        let writer = std.path.join(t.path(), "writer")
+        let reader = std.path.join(t.path(), "reader")
+        let patch = check_clean_patch([("VEIN_REMOTE_URL", "file://$shared"), ("VEIN_REMOTE_WRITE", "1")])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let origin = std.path.join(t.path(), "origin")
+            assert check_fake(origin, ws, compiler, "build", "60000").starts_with("miss exit=0")
+            std.sys.Fs.remove(ran)?
+            let sessions = std.path.join(shared, "sessions")
+            std.sys.Fs.rename(sessions, std.path.join(t.path(), "unused"))?
+            for expected in ["remote-hit", "hit"] {
+                if expected == "hit" {
+                    assert !path_exists(sessions)
+                    std.sys.Fs.rename(shared, std.path.join(t.path(), "offline"))?
+                    check_write(shared, "unavailable")?
+                }
+                for home in [writer.clone(), reader.clone()] {
+                    std.sys.Fs.remove(out)?
+                    let access = std.sys.EnvPatch.new()
+                    if home == reader { access = access.unset("VEIN_REMOTE_WRITE") }
+                    provide { std.sys.Env.Overlay(access) } {
+                        let result = check_fake(home, ws, compiler, "build", "60000")
+                        assert result.starts_with("$expected exit=0 out=ok: built tiny.main -> tiny err=note from dev")
+                    }
+                    assert !remote_cooling_down(CasStore.open(home)?)
+                    assert check_read(out)? == "built with dev\n"
+                    assert !path_exists(ran)
+                }
+            }
+            check_write(std.path.join(ws, "src/main.blood"), FIXTURE_MAIN.replace("{ 0 }", "{ 1 }"))?
+            let changed = check_fake(writer, ws, compiler, "build", "60000")
+            assert changed.starts_with("miss exit=0") && changed.contains("remote unavailable:")
+            assert path_exists(ran)
+            std.sys.Fs.remove(ran)?
+            std.sys.Fs.remove(out)?
+            assert check_fake(writer, ws, compiler, "build", "60000").starts_with("hit exit=0")
+            assert !path_exists(ran)
+            assert check_read(out)? == "built with dev\n"
+        }
+    }
+}

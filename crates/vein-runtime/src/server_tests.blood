@@ -202,6 +202,75 @@ priv fn check_index_body(digests: Vec<vein_core.Digest>) -> Vec<u8> {
     vein_core.encode_probe_index(index)
 }
 
+test "vein_runtime server publishes only complete generations and hides damaged entries without losing live ones" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("vein-server-publish")?
+        defer std.test.TempDir.close_quiet(move t)
+        let store = CasStore.open(std.path.join(t.path(), "served"))?
+        let blob = store.put_bytes(b"output")?
+        let first = check_generation("unit", blob, 6)
+        let probe = first.probe.digest
+        let next = check_generation("unit", blob, 6)
+        next.stderr = digest_of_text("warning")
+        let digest = next.digest()
+        let body = vein_core.encode_generation(next)
+        let update = check_index_body([digest])
+        assert write_object(store, .Generation, first.digest(), vein_core.encode_generation(first).view_of()).status == 201
+        assert read_object(store, .Probe, probe).status == 404
+        assert write_object(store, .Probe, probe, check_index_body([first.digest()]).view_of()).status == 201
+        assert write_object(store, .Generation, digest, body.view_of()).status == 409
+        assert write_object(store, .Blob, next.stderr, b"warning").status == 201
+        assert write_object(store, .Blob, next.stderr, b"changed").status == 400
+        assert store.has_blob(next.stderr)
+        check_flip(store.blob_path(next.stderr), 0)?
+        assert write_object(store, .Generation, digest, body.view_of()).status == 409
+        assert !path_exists(generation_path(store, digest))
+        assert write_object(store, .Blob, next.stderr, b"warning").status == 201
+        assert write_object(store, .Generation, digest, body.view_of()).status == 201
+        let mixed = check_index_body([digest, digest_of_text("unknown")])
+        assert write_object(store, .Probe, probe, mixed.view_of()).status == 409
+        assert store.probe_generations(first.probe) == [first.digest()]
+        std.sys.Fs.remove(store.blob_path(next.stderr))?
+        assert write_object(store, .Probe, probe, update.view_of()).status == 409
+        assert store.probe_generations(first.probe) == [first.digest()]
+        assert write_object(store, .Blob, next.stderr, b"warning").status == 201
+        assert write_object(store, .Probe, probe, update.view_of()).status == 201
+        assert read_object(store, .Probe, probe).body == check_index_body([first.digest(), digest])
+        check_flip(store.blob_path(next.stderr), 0)?
+        assert read_object(store, .Generation, digest).status == 404
+        assert read_object(store, .Probe, probe).body == check_index_body([first.digest()])
+        std.sys.Fs.remove(store.blob_path(blob))?
+        assert read_object(store, .Probe, probe).status == 404
+    }
+}
+
+priv fn check_probe_update(store: CasStore, probe: vein_core.Digest, digest: vein_core.Digest) -> u16 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    write_object(store, .Probe, probe, check_index_body([digest]).view_of()).status
+}
+
+test "vein_runtime server merges parallel singleton publications for one probe and deduplicates retries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("vein-server-merge")?
+        defer std.test.TempDir.close_quiet(move t)
+        let store = CasStore.open(std.path.join(t.path(), "served"))?
+        let first = check_generation("unit", store.put_bytes(b"one")?, 3)
+        let second = check_generation("unit", store.put_bytes(b"two")?, 3)
+        let probe = first.probe.digest
+        let a = store.put_generation(first)?
+        let b = store.put_generation(second)?
+        let statuses: Vec<u16> = scope {
+            let left = fork { check_probe_update(store.duplicate(), probe, a) }
+            let right = fork { check_probe_update(store.duplicate(), probe, b) }
+            [std.tasks.Task.join_ok(move left), std.tasks.Task.join_ok(move right)]
+        }
+        assert statuses == [201, 201]
+        let merged = read_object(store, .Probe, probe)
+        assert merged.body == check_index_body([a, b]) || merged.body == check_index_body([b, a])
+        assert check_probe_update(store, probe, a) == 201
+        assert read_object(store, .Probe, probe).body == check_index_body([b, a])
+    }
+}
+
 priv struct Guarded {
     roles: Vec<u64>
     indexes: Vec<u64>
@@ -231,8 +300,11 @@ priv fn check_guarded_requests(port: u64, served: CasStore) -> Guarded needs { s
     let own = "$base/v1/probes/${generation.probe.digest.to_hex()}"
     let foreign = "$base/v1/probes/${digest_of_text("another probe").to_hex()}"
     let indexes: Vec<u64> = [
+        check_send(.Put, "$base/v1/generations/${digest.to_hex()}", "reader", vein_core.encode_generation(generation).view_of()),
         check_send(.Put, own, "writer", check_index_body([digest]).view_of()),
         check_send(.Put, "$base/v1/generations/${digest.to_hex()}", "writer", vein_core.encode_generation(generation).view_of()),
+        check_send(.Put, own, "reader", check_index_body([digest]).view_of()),
+        check_send(.Get, own, "reader", empty.view_of()),
         check_send(.Put, own, "writer", check_index_body([digest]).view_of()),
         check_send(.Put, foreign, "writer", check_index_body([digest]).view_of()),
         check_send(.Put, own, "writer", check_index_body([digest, digest_of_text("unknown")]).view_of()),
@@ -271,7 +343,7 @@ test "vein_runtime server checks probe entries, sizes and the write token and do
             outcome?
         }
         assert found.roles == [401, 401, 201, 200, 200, 401]
-        assert found.indexes == [409, 201, 201, 409, 409, 404]
+        assert found.indexes == [401, 409, 201, 401, 404, 201, 409, 409, 404]
         assert found.sizes == [413]
         assert found.early == [true, true]
         assert found.busy == 503

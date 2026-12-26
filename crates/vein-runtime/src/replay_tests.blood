@@ -164,7 +164,7 @@ test "vein_runtime a generation that also writes a Makefile is refused locally a
     }
 }
 
-priv fn check_admission_failure(ordinary: bool) needs { std.os.Libc, std.sys.Host } fails { std.sys.IoError, StoreError, std.Malformed, CheckFailed } {
+priv fn check_no_admission(ordinary: bool) needs { std.os.Libc, std.sys.Host } fails { std.sys.IoError, StoreError, std.Malformed, CheckFailed } {
     let t = std.test.TempDir.with_prefix("vein-no-admission")?
     defer std.test.TempDir.close_quiet(move t)
     let home = std.path.join(t.path(), "home")
@@ -178,62 +178,15 @@ priv fn check_admission_failure(ordinary: bool) needs { std.os.Libc, std.sys.Hos
     let patch = check_quiet_patch(compiler)?
     provide { std.sys.Env.Overlay(patch) } {
         let result = check_fake(home, ws, compiler, "build", "60000")
-        check_that(result.starts_with("driver error: memory admission failed"), result)?
-        check_that(!path_exists(std.path.join(tools, "ran")), "the compiler started without a lease")?
+        check_that(result.starts_with("miss exit=0"), result)?
+        check_that(path_exists(std.path.join(tools, "ran")), "stock compiler should run without a lease")?
     }
 }
 
-test "vein_runtime a failed memory admission starts no compiler" {
+test "vein_runtime compilation needs no VEIN memory scheduler" {
     provide { std.os.Libc, std.sys.Host } {
         for ordinary in [false, true] {
-            check_admission_failure(ordinary)?
-        }
-    }
-}
-
-priv fn check_recorded_peaks(store: CasStore) -> u64 needs { std.sys.Fs } {
-    try {
-        [e.name.clone() for e in std.sys.Fs.list(store.path("rss"))? if !e.name.ends_with(".lock")].len()
-    } catch {
-        std.sys.IoError { .. } => 0,
-    }
-}
-
-priv fn check_peak(command: str, set: Vec<(str, str)>, recorded: bool, ordinary: bool) needs { std.os.Libc, std.sys.Host } fails { std.sys.IoError, StoreError, std.Malformed, CheckFailed } {
-    let t = std.test.TempDir.with_prefix("vein-peak")?
-    defer std.test.TempDir.close_quiet(move t)
-    let home = std.path.join(t.path(), "home")
-    let store = check_store(home)?
-    if ordinary { check_take_ordinary_path(store)? }
-    let ws = std.path.join(t.path(), "ws")
-    check_fixture(ws)?
-    let compiler = check_tool(std.path.join(t.path(), "tools"), "vein-blood-driver", MARKING_COMPILER)?
-    let quiet = check_quiet_patch(compiler)?
-    provide { std.sys.Env.Overlay(quiet) } {
-        let patch = std.sys.EnvPatch.new()
-        for (name, value) in set {
-            patch = patch.set(name, value)?
-        }
-        provide { std.sys.Env.Overlay(patch) } {
-            let result = check_fake(home, ws, compiler, command, "60000")
-            check_that(result.starts_with("miss exit=0"), result)?
-        }
-    }
-    let found = check_recorded_peaks(store)
-    check_that(found == if recorded { 1 } else { 0 }, "$command ordinary=$ordinary recorded $found peaks")?
-}
-
-test "vein_runtime peak memory is recorded unless a daemon may have compiled" {
-    provide { std.os.Libc, std.sys.Host } {
-        for ordinary in [false, true] {
-            check_peak("test", [], true, ordinary)?
-            check_peak("check", [], false, ordinary)?
-            check_peak("check", [("CI", "1")], true, ordinary)?
-            check_peak("check", [("VEIN_DAEMON", "0")], true, ordinary)?
-            check_peak("check", [("VEIN_DAEMON", "shared"), ("CI", "1")], false, ordinary)?
-            check_peak("build", [], true, ordinary)?
-            check_peak("build --dev", [], false, ordinary)?
-            check_peak("build --dev", [("GITHUB_ACTIONS", "true")], true, ordinary)?
+            check_no_admission(ordinary)?
         }
     }
 }
