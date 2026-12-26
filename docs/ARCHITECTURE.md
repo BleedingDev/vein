@@ -51,7 +51,7 @@ A run is identified by two digests (`model.blood`, `driver.blood`):
 
 ### What goes into a probe
 
-- **Arguments**, normalized: `cwd=<relative dir>` first, then every argument, with absolute paths inside the workspace rewritten as workspace-relative tokens. VEIN also appends `compiler-role=vein-driver|blood`, `daemon=<off|worktree|shared>` and the library bundle state (`exec.blood`). Test runs add `replay=every-verdict-vouched`.
+- **Arguments**, normalized: `cwd=<relative dir>` first, then every argument, with absolute paths inside the workspace rewritten as workspace-relative tokens. VEIN also appends `compiler-role=vein-driver|blood`, `daemon=<off|worktree|shared>` and the library bundle state (`exec.blood`). Tests bypass result reuse.
 - **Environment**: every `BLOOD_*` variable except `BLOOD_DAEMON`, plus a fixed list that can change a compile or its output (`CC`, `CFLAGS`, `LDFLAGS`, `CPATH`, `LIBRARY_PATH`, `SDKROOT`, the Apple deployment targets, `DEVELOPER_DIR`, `SOURCE_DATE_EPOCH`, `NO_COLOR`/`CLICOLOR*`/`FORCE_COLOR`/`TERM`/`COLUMNS`, `CI`, `TZ`, the Android SDK/NDK variables, `VEIN_EPHEMERAL`, `VEIN_DAEMON_PROFILE` and others; see `FIXED_ENV` in `invocation.blood`). Values are hashed, never stored.
 - **Ancestor files**: any `blood-lint.json`, `workspace.blood`, `package.blood` or `package.lock` in a directory above the workspace root (`checkout.blood`).
 - **Toolchain digest** (`toolchain.blood`): the compiler binary, `blood-dev` beside it, its `share/` tree, every standard-library store it can mount (versioned, `std-store.current` pointers and the stores they name, plain `std-store`), and the host C toolchain: the compilers and linkers named by `BLOOD_CC`, `BLOOD_RELEASE_CC`, `BLOOD_DEV_CC`, `BLOOD_LD` and `CC`, `cc`, `clang`, `ld`, `mold`, `ld.lld`, `ld.lld-16` to `ld.lld-23`, LLVM installs under `/usr/lib/llvm-*` and the newest `clang-N` on `PATH`; on Linux, `ar`, `llvm-ar`, `objcopy` and `llvm-objcopy`; on macOS, the selected Xcode or Command Line Tools `clang`, `ld`, `libtool`, `libLTO.dylib` and SDK settings; and the libLLVM libraries Blood probes for, so installing, removing or changing one changes the digest (`host_tools.blood`). A per-toolchain index remembers file identities so unchanged files are not re-hashed; `vein toolchain prime` fills it ahead of time.
@@ -112,13 +112,13 @@ The compiler's version is the `X.Y.Z` in the first line of `<compiler> --version
 6. **Singleflight.** Take the probe's flight lock. If another process holds it, wait for it, then look up again: **coalesced**.
 7. **Remote.** If `VEIN_REMOTE_URL` is set, pull the probe, its generations and their blobs, verify them and replay: **remote-hit**.
 8. **Lock the outputs.** Take per-path output locks for every file the build will write (waiting up to `VEIN_OUTPUT_LOCK_MS`, default 30 minutes). If another build wrote them in the meantime, look up again.
-9. **Compile (miss).** Restore a stored session into the worktree if the fork policy allows it, take an admission lease, run the compiler with its outputs redirected into private staging under the store, then check that nothing traced changed during the compile.
+9. **Compile (miss).** Restore a stored session into the worktree if the fork policy allows it, run the compiler with its outputs redirected into private staging under the store, then check that nothing traced changed during the compile.
 10. **Publish.** Store the outputs, stdout and stderr as blobs, record a generation under the probe, push it if `VEIN_REMOTE_WRITE=1`, and install the staged outputs into the workspace by rename.
 
 What is never stored, even though the run is a miss:
 
 - a compile that exits non-zero (`failure is not cached`);
-- a test run unless Blood reported that every verdict was reused (nothing executed, failed or refused, and not `--list`), because VEIN cannot see what a test read (`receipt.blood`);
+- any test run; only Blood decides which verdicts can be reused;
 - a compile during which a traced input, the toolchain, a directory in or above the workspace, or the library bundle changed;
 - a compile whose output name could not be determined or whose output was not locked for the whole compile.
 
@@ -142,20 +142,13 @@ If VEIN had to wait for another build's output locks, or the workspace changed b
 
 Each probe has a flight lock at `locks/flight-<probe>` (`singleflight.blood`). The first process to take it compiles; others wait for it (up to 30 minutes) and then replay the result as **coalesced**. In the benchmark, four worktrees building the same commit from cold produced one miss and three coalesced runs.
 
-### Admission
+### Compiler concurrency
 
-Before compiling, VEIN asks for a lease in `leases/` sized by the unit's predicted peak RSS: the largest peak recorded in `rss/` (last 8), or 1 GiB for a compile with no history (`sched.blood`, `leases.blood`). With no other live lease it is admitted at once, even if it is larger than the limit, and then runs alone. Beside other leases it waits while the host is squeezed (critical pressure, little available memory, or heavy swapping), while the CPU slots are taken, or while its predicted peak does not fit both under the limit together with the reserved memory and in the memory available now. The limit and the CPU slots come from the host, optionally capped by `VEIN_MEM_LIMIT`. A process waits up to 10 minutes for admission; if it is not admitted, the compiler is not started. A held lease whose record cannot be read blocks admission until its owner exits.
-
-Host memory comes from `/proc/meminfo` and `/proc/pressure/memory` (PSI) on Linux, and from `sysctl` (`hw.memsize`, `vm.swapusage`, `kern.memorystatus_vm_pressure_level`) and `vm_stat` on macOS (`memory.blood`). If they cannot be read, VEIN assumes 4 GiB total, 1 GiB available and elevated pressure. `vein doctor` prints both the snapshot and the resulting budget.
+The driver does not reserve memory or override Blood’s worker count. `vein doctor` reports host pressure for diagnostics only. Flight locks coordinate one key, not unrelated compilations or machines.
 
 ## Sessions and forking
 
-The Blood compiler keeps incremental state in `.blood/store-main` inside each worktree. VEIN can snapshot that directory into `sessions/` and restore it into a worktree that has none, so a new worktree's first miss starts from another worktree's compiler state instead of from nothing (`session.blood`).
-
-- A session belongs to a session unit: the package names, the digests of all manifests and `package.lock`, and the compiler role. VEIN keeps the 3 newest per unit.
-- Restoring picks the kept session that shares the most source files with the worktree, and needs at least 2 (`select_fork_base` in `validate.blood`). It never touches a worktree that already has a live `.blood/store-main`.
-- `VEIN_FORK=0` never snapshots or restores, `VEIN_FORK=1` always does, and by default VEIN snapshots only after compiles of 1.5 s or more (`fork_policy.blood`). `VEIN_EPHEMERAL` (set and not `0`) disables both. `lint` never restores.
-- A run that restored a session is logged as `miss forked`.
+Stock Blood 0.0.23 keeps checkout state in its own external store. Leave `VEIN_FORK` and `BLOOD_DB` unset. The legacy opt-in snapshot mechanism targets `.blood/store-main`, not the current workspace store. Never copy or share mutable compiler state between checkouts.
 
 ## Library bundles
 

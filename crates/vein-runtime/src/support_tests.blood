@@ -52,5 +52,5 @@ priv fn check_generation(name: str, blob: vein_core.Digest, size: u64) -> vein_c
 }
 
 priv fn check_settings() -> RunSettings {
-    RunSettings { mem_limit_bytes: .None, output_lock_ms: DEFAULT_FLIGHT_TIMEOUT_MS }
+    RunSettings { output_lock_ms: DEFAULT_FLIGHT_TIMEOUT_MS }
 }

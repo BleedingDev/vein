@@ -73,7 +73,7 @@ priv fn located(path: str, origin: CompilerOrigin) -> LocatedCompiler needs { st
 
 priv fn compiler_in(exe_dir: Option<str>) -> LocatedCompiler needs { std.sys.Env, std.sys.Fs } fails { DriverError } {
     let named: str = std.sys.Env.var("VEIN_BLOOD_BIN") ?? ""
-    let disabled = std.sys.Env.var("VEIN_DRIVER") == .Some("0")
+    let disabled = std.sys.Env.var("VEIN_DRIVER") != .Some("1")
     if named.is_empty() && !disabled {
         if installed_driver(exe_dir) is .Some(driver) { return located(driver, .Installed)? }
     }

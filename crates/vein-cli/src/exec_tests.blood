@@ -265,7 +265,7 @@ test "vein_cli an invalid setting exits 2 before the compiler starts and fails d
         let dir = std.sys.Fs.resolve(t.path())?
         let compiler = check_compiler(dir, 0)?
         let home = std.path.join(dir, "home")
-        for name in ["VEIN_MEM_LIMIT", "VEIN_OUTPUT_LOCK_MS"] {
+        for name in ["VEIN_OUTPUT_LOCK_MS"] {
             let patch = std.sys.EnvPatch.new().set("VEIN_BLOOD_BIN", compiler)?.set(name, "lots")?
             provide { std.sys.Env.Overlay(patch) } {
                 assert run_passthrough(["check"], .Some(home.clone()), dir) == 2

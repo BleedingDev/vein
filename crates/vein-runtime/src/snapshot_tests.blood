@@ -20,6 +20,7 @@ test "vein_runtime a workspace.blood module is portable source, not a checkout b
         }
         let cold = check_run(store, first, "check")?
         assert cold.disposition == .Miss && cold.exit_code == 0 && cold.note == ""
+        assert !path_exists(std.path.join(first, ".blood"))
         assert check_run(store, other, "check")?.disposition == .Hit
 
         let module = std.path.join(other, "src/workspace.blood")

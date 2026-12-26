@@ -173,7 +173,7 @@ test "vein_cli watch usage errors name what is wrong" {
 }
 
 test "vein_cli help describes the new commands and the log line" {
-    for text in ["toolchain prime", "watch [--poll-ms N] -- <blood args...>", "runs the build in the workspace", "writes the -o file", "uses CPU after each edit", "toolchain=", "inputs=", "admit=", "compile=", "publish="] {
+    for text in ["toolchain prime", "watch [--poll-ms N] -- <blood args...>", "runs the build in the workspace", "writes the -o file", "uses CPU after each edit", "toolchain=", "inputs=", "compile=", "publish="] {
         assert USAGE.contains(text)
     }
 }

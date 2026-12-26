@@ -15,20 +15,10 @@ priv fn host_into(mut report: Report) needs { std.os.Libc, std.sys.Process, std.
     report.line("host: ${vein_sys.target_triple_for(profile.os, profile.arch)}, ${profile.cpu_count} cpus")
     report.line(memory_line(vein_sys.memory_snapshot()))
     try {
-        admission_into(vein_runtime.RunSettings.from_env()?, mut report)
+        let _ = vein_runtime.RunSettings.from_env()?
     } catch {
         e => report.fail("settings: UNUSABLE, ${e.render()}"),
     }
-}
-
-priv fn admission_into(settings: vein_runtime.RunSettings, mut report: Report) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let slots = vein_runtime.host_cpu_slots()
-    let budget = vein_runtime.live_host_budget(slots, settings.mem_limit_bytes)
-    let limit: str = match budget.limit_bytes {
-        .Some(bytes) => ", VEIN_MEM_LIMIT ${vein_core.format_bytes(bytes)}",
-        .None => "",
-    }
-    report.line("admission: ${budget.cpu_slots} cpu slots, ${vein_core.format_bytes(budget.headroom_bytes)} headroom$limit")
 }
 
 priv fn version_of(path: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { vein_sys.ProcessError } {
@@ -42,7 +32,7 @@ priv fn origin_reason(origin: vein_runtime.CompilerOrigin) -> str {
     match origin {
         .Named => "chosen by VEIN_BLOOD_BIN",
         .Installed => "vein-blood-driver",
-        .PathDriverDisabled => "VEIN_DRIVER=0 skips vein-blood-driver",
+        .PathDriverDisabled => "stock blood on PATH",
         .PathNoDriver => "no vein-blood-driver was found beside the executable or in ~/.local/bin",
     }
 }

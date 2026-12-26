@@ -46,10 +46,8 @@ commands:
 
 environment:
   VEIN_HOME                store directory (default ~/.cache/vein)
-  VEIN_BLOOD_BIN           compiler to run. Default: vein-blood-driver beside the
-                           vein executable, then in ~/.local/bin, then blood on
-                           PATH. The working directory is never searched
-  VEIN_DRIVER=0            skip vein-blood-driver in that default
+  VEIN_BLOOD_BIN           compiler to run. Default: stock blood on PATH
+  VEIN_DRIVER=1            opt in to discovery of a separately installed driver
   VEIN_DAEMON              shared, on or off. Default: one daemon per worktree
                            with vein-blood-driver, none with stock blood.
                            shared serves all worktrees, one build at a time.
@@ -60,7 +58,7 @@ environment:
                            Used only if it is a real directory, yours, mode 0700.
                            toolchain prime --deps always seals $$VEIN_HOME/lib
   VEIN_LOG=1               one line on stderr: hit or miss, total=, toolchain=,
-                           inputs=, admit=, compile=, publish=, hydrate=,
+                           inputs=, compile=, publish=, hydrate=,
                            snapshot=, overlap= (above 0: hashed beside the
                            compile) and exit=
   VEIN_WORKERS             comma-separated vein serve URLs for distributed shard
@@ -68,14 +66,13 @@ environment:
                            with automatic local fallback). Uses VEIN_WORKERS_TOKEN
                            for bearer auth
   VEIN_FORK                0 never, 1 always reuse another worktree's .blood;
-                           unset: only after compiles of 1.5 s or more
+                           unset: never copy compiler state
   VEIN_EPHEMERAL           set and not 0: a throwaway run; no compiler state is
                            restored or saved for reuse
   VEIN_OUTPUT_LOCK_MS      how long to wait for another build of the same output
                            (default 1800000). If it stays locked, the build fails
                            without running the compiler
   VEIN_CAP                 default size cap for gc
-  VEIN_MEM_LIMIT           memory limit for admitting concurrent compiles
   VEIN_REMOTE_URL          file:///dir, http:// or https:// remote cache
   VEIN_REMOTE_WRITE=1      also upload to the remote cache
   VEIN_REMOTE_TOKEN        bearer token for the remote cache; to upload to a

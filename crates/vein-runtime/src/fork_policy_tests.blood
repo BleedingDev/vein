@@ -21,29 +21,11 @@ test "vein_runtime fork policy reads VEIN_FORK and gates automatic snapshots on 
     }
 }
 
-test "vein_runtime auto BLOOD_JOBS scales with active leases, honors overrides and stays out of cache key" {
+test "vein_runtime compiler parallelism stays out of the result key" {
     provide { std.sys.Host } {
-        assert compute_auto_jobs(10, 1) == 10
-        assert compute_auto_jobs(10, 2) == 5
-        assert compute_auto_jobs(10, 3) == 3
-        assert compute_auto_jobs(1, 4) == 1
-        assert compute_auto_jobs(0, 0) == 1
-        let clear = std.sys.EnvPatch.new().unset("BLOOD_JOBS").unset("VEIN_AUTO_JOBS")
-        provide { std.sys.Env.Overlay(clear) } {
-            assert resolve_auto_jobs(10, 1) == .Some(10)
-            assert resolve_auto_jobs(10, 2) == .Some(5)
-        }
-        let user_set = std.sys.EnvPatch.new().set("BLOOD_JOBS", "4")?.unset("VEIN_AUTO_JOBS")
-        provide { std.sys.Env.Overlay(user_set) } {
-            assert resolve_auto_jobs(10, 1) == .None
-            let env = compile_env()
-            for item in env {
-                assert item.name != "BLOOD_JOBS"
-            }
-        }
-        let disabled = std.sys.EnvPatch.new().unset("BLOOD_JOBS").set("VEIN_AUTO_JOBS", "0")?
-        provide { std.sys.Env.Overlay(disabled) } {
-            assert resolve_auto_jobs(10, 1) == .None
+        let patch = std.sys.EnvPatch.new().set("BLOOD_JOBS", "4")?
+        provide { std.sys.Env.Overlay(patch) } {
+            for item in compile_env() { assert item.name != "BLOOD_JOBS" }
         }
     }
 }

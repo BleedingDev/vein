@@ -453,7 +453,7 @@ priv fn replayed_outcome(found: Replayed, disposition: Disposition) -> RunOutcom
     }
 }
 
-priv fn compiler_command(exec: ExecutionSpec, args: [str], cwd: str, blood_jobs: Option<u64>, obj_cache: Option<str>) -> vein_sys.CommandSpec {
+priv fn compiler_command(exec: ExecutionSpec, args: [str], cwd: str, obj_cache: Option<str>) -> vein_sys.CommandSpec {
     let spec = vein_sys.CommandSpec.new(exec.compiler.path)
     for arg in args {
         spec.arg(arg)
@@ -462,7 +462,6 @@ priv fn compiler_command(exec: ExecutionSpec, args: [str], cwd: str, blood_jobs:
     let (enabled, shared) = daemon_env(exec)
     apply_daemon_env(mut spec, enabled, shared)
     apply_bundle_env(mut spec, exec.lib_bundle)
-    if blood_jobs is .Some(jobs) { spec.env("BLOOD_JOBS", "$jobs") }
     if obj_cache is .Some(dir) { spec.env("BLOOD_OBJ_CACHE", dir) }
     spec
 }
@@ -512,7 +511,7 @@ priv fn inherit_child(exec: ExecutionSpec, args: [str], cwd: str) -> i32 needs {
     let cmd = std.sys.RawCommand.new(move argv)
     cmd.cwd = cwd.clone()
     cmd.env = .Some(try {
-        vein_sys.raw_child_environment(compiler_command(exec, args, cwd, .None, .None))?
+        vein_sys.raw_child_environment(compiler_command(exec, args, cwd, .None))?
     } catch {
         e => fail DriverError.Execution { detail: process_detail(e) },
     })
@@ -594,9 +593,6 @@ priv fn stamp_rules(job: Job, prepared: Prepared) -> WalkRules {
 }
 
 priv fn compile_baseline(job: Job, prepared: Prepared) -> Baseline needs { std.sys.Fs } {
-    for dir in [job.checkout.root.clone(), working_dir(job.checkout)] {
-        let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(std.path.join(dir, ".blood"))
-    }
     try {
         Baseline { stamps: directory_stamps(job.checkout.root, stamp_rules(job, prepared))?, fault: "" }
     } catch {
@@ -680,7 +676,7 @@ priv fn settle_compile(job: Job, prepared: Prepared, mut staging: Staging, mut o
     if staging.root.is_empty() { return }
     if out.exit_code == 0 && staging.defaulted && reported_entry(out.stdout.view_of()) is .Some(entry) && default_name_for(job, prepared, entry) != file_name_of(staging.outputs[0].at) {
         staging = unstaged(job.args.view_of(), "not stored: the output name cannot be determined")
-        let running = start_compile(compiler_command(job.exec, job.args.view_of(), job.cwd, .None, resolve_obj_cache(job.store)))?
+        let running = start_compile(compiler_command(job.exec, job.args.view_of(), job.cwd, resolve_obj_cache(job.store)))?
         out = finish_compile(move running, mut timings)?
         return
     }
@@ -890,7 +886,7 @@ priv fn execute_miss(job: Job, mut prepared: Prepared, locks: OutputLocks, locke
     let staging_root: str = staging.root.clone()
     defer discard_staging(staging_root)
     let baseline = compile_baseline(job, prepared)
-    let cmd = compiler_command(job.exec, staging.args.view_of(), job.cwd, .None, resolve_obj_cache(store))
+    let cmd = compiler_command(job.exec, staging.args.view_of(), job.cwd, resolve_obj_cache(store))
     apply_shard_workers(mut cmd, store, .None)
     let running = start_compile(cmd)?
     let out = finish_compile(move running, mut timings)?
@@ -1119,7 +1115,7 @@ priv fn bootstrap(job: Job, invocation: Invocation, mut index: DigestIndex) -> B
     let staging_root: str = staging.root.clone()
     defer discard_staging(staging_root)
     let baseline = compile_baseline(job, prepared)
-    let running = start_compile(compiler_command(job.exec, staging.args.view_of(), job.cwd, .None, resolve_obj_cache(job.store)))?
+    let running = start_compile(compiler_command(job.exec, staging.args.view_of(), job.cwd, resolve_obj_cache(job.store)))?
     .Ran(overlap_miss(job, mut prepared, move cold, move running, mut staging, baseline, locks, locked, mut index, mut timings)?)
 }
 

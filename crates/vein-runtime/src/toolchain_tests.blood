@@ -67,6 +67,8 @@ priv fn check_discovery(root: str) needs { std.os.Libc, std.sys.Fs, std.sys.Env,
         check_program(beside, "exit 0")?
         let base: Vec<(str, str)> = [("HOME", ""), ("PATH", search.clone())]
         check_that(check_found(exe, base)? == beside, "the driver beside the executable")?
+        let stock = std.sys.EnvPatch.new().unset("VEIN_DRIVER")
+        provide { std.sys.Env.Overlay(stock) } { assert check_found(exe, base)? == path_blood }
         let disabled: Vec<(str, str)> = [("PATH", search.clone()), ("VEIN_DRIVER", "0")]
         check_that(check_found(exe, disabled)? == path_blood, "VEIN_DRIVER=0")?
         let overridden: Vec<(str, str)> = [("PATH", search.clone()), ("VEIN_BLOOD_BIN", named.clone())]

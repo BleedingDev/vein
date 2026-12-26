@@ -181,9 +181,8 @@ priv fn run_priming(store: CasStore, exec: ExecutionSpec, dir: str, here: str) -
     let args: Vec<str> = ["build", "--lib-bundle", dir.clone()]
     let sealing = spec_copy(exec)
     sealing.lib_bundle = dir.clone()
-    let blood_jobs = resolve_auto_jobs(host_cpu_slots(), 1)
     try {
-        vein_sys.run_command(compiler_command(sealing, args.view_of(), here, blood_jobs, resolve_obj_cache(store)))?
+        vein_sys.run_command(compiler_command(sealing, args.view_of(), here, resolve_obj_cache(store)))?
     } catch {
         e => fail DriverError.Execution { detail: process_detail(e) },
     }

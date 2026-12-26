@@ -123,26 +123,26 @@ priv fn check_refused_setting(on: Bench, name: str, value: [u8]) needs { std.os.
     }
 }
 
-test "vein_runtime an invalid memory or lock setting fails before the compiler starts" {
+test "vein_runtime an invalid lock setting fails before the compiler starts" {
     provide { std.os.Libc, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("vein-settings")?
         defer std.test.TempDir.close_quiet(move t)
         let on = check_bench(t.path(), true)?
         let undecodable: [u8; 2] = ['1', 255]
-        for name in ["VEIN_MEM_LIMIT", "VEIN_OUTPUT_LOCK_MS"] {
+        for name in ["VEIN_OUTPUT_LOCK_MS"] {
             check_refused_setting(on, name, std.bytes.of_str("soon").view_of())?
             check_refused_setting(on, name, undecodable)?
         }
         check_that(check_argv(on.tools).is_empty(), "the compiler started")?
-        let patch = std.sys.EnvPatch.new().set("VEIN_MEM_LIMIT", "2GiB")?.set("VEIN_OUTPUT_LOCK_MS", "25")?
+        let patch = std.sys.EnvPatch.new().set("VEIN_OUTPUT_LOCK_MS", "25")?
         provide { std.sys.Env.Overlay(patch) } {
             let settings = RunSettings.from_env()?
-            check_that(settings.mem_limit_bytes == .Some(2_147_483_648) && settings.output_lock_ms == 25, "parsed")?
+            check_that(settings.output_lock_ms == 25, "parsed")?
         }
-        let unset = std.sys.EnvPatch.new().unset("VEIN_MEM_LIMIT").set("VEIN_OUTPUT_LOCK_MS", "")?
+        let unset = std.sys.EnvPatch.new().set("VEIN_OUTPUT_LOCK_MS", "")?
         provide { std.sys.Env.Overlay(unset) } {
             let settings = RunSettings.from_env()?
-            check_that(settings.mem_limit_bytes is .None && settings.output_lock_ms == DEFAULT_FLIGHT_TIMEOUT_MS, "defaults")?
+            check_that(settings.output_lock_ms == DEFAULT_FLIGHT_TIMEOUT_MS, "defaults")?
         }
     }
 }

@@ -1,5 +1,7 @@
 # Contributing to VEIN
 
+Use stock Blood 0.0.23. Read [shared cache invariants](docs/SHARED-CACHE.md) before changing any lookup, key, publication or execution path. Test new reuse rules with a positive hit and a changed-input miss. Never share mutable compiler stores, replay whole test runs or add a memory scheduler.
+
 Thank you for helping. VEIN replays compiler output instead of running the compiler, so a single wrong replay is worse than any slowdown. The rules below keep it sound.
 
 ## Agree on the change first
